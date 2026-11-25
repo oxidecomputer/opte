@@ -853,6 +853,11 @@ impl<T: ByteSliceMut> LightweightMeta<T> for OxideGeneve<T> {
 
         geneve::validate_options(&self.0.outer_encap)
     }
+
+    #[inline]
+    fn matches_flow(&self, flow: &InnerFlowId) -> bool {
+        self.0.matches_flow(flow)
+    }
 }
 
 impl<T: ByteSlice> From<OxideGeneve<T>> for OpteMeta<T> {

@@ -37,6 +37,7 @@ use super::packet::OpteMeta;
 use super::packet::ParseError;
 use super::rule::CompiledTransform;
 use crate::api::IcmpInfo;
+use crate::api::L4Info;
 use crate::api::PortInfo;
 use core::fmt;
 use illumos_sys_hdrs::mac::MacEtherOffloadFlags;
@@ -426,6 +427,43 @@ fn flow_id<V: ByteSlice>(
     InnerFlowId { proto, addrs, proto_info }
 }
 
+#[inline(always)]
+fn flow_id_matches<V: ByteSlice>(
+    l3: Option<&ValidL3<V>>,
+    ulp: Option<&ValidUlp<V>>,
+    other: &InnerFlowId,
+) -> bool {
+
+    let a = match (l3, &other.addrs) {
+        (Some(ValidL3::Ipv4(pkt)), AddrPair::V4 { src, dst }) => {
+            &pkt.source() == src && &pkt.destination() == dst && pkt.protocol().0 == other.proto
+        },
+
+        (Some(ValidL3::Ipv6(pkt)), AddrPair::V6 { src, dst }) => {
+            &pkt.source() == src && &pkt.destination() == dst && pkt.next_layer().unwrap_or_default().0 == other.proto
+        },
+
+        // gross oversimplification but any of these cases will be slowpath traffic anyhow.
+        _ => false,
+    };
+
+    a && match (ulp, other.l4_info()) {
+        (Some(ValidUlp::Tcp(t)), Some(L4Info::Ports(PortInfo { src_port, dst_port }))) => {
+            t.source() == *src_port && t.destination() == *dst_port
+        }
+        (Some(ValidUlp::Udp(t)), Some(L4Info::Ports(PortInfo { src_port, dst_port }))) => {
+            t.source() == *src_port && t.destination() == *dst_port
+        }
+        (Some(ValidUlp::IcmpV4(v4)), Some(L4Info::Icmpv4(IcmpInfo { ty, code, id }))) => {
+            v4.ty().0 == *ty && v4.code() == *code && v4.echo_id().unwrap_or_default() == *id
+        }
+        (Some(ValidUlp::IcmpV6(v6)), Some(L4Info::Icmpv6(IcmpInfo { ty, code, id }))) => {
+            v6.ty().0 == *ty && v6.code() == *code && v6.echo_id().unwrap_or_default() == *id
+        }
+        _ => false,
+    }
+}
+
 #[derive(Parse)]
 pub struct NoEncap<Q: ByteSlice> {
     #[ingot(control = exit_on_arp)]
@@ -569,6 +607,11 @@ impl<V: ByteSliceMut> LightweightMeta<V> for ValidNoEncap<V> {
 
         Ok(())
     }
+
+    #[inline]
+    fn matches_flow(&self, flow: &InnerFlowId) -> bool {
+        flow_id_matches(self.inner_l3.as_ref(), self.inner_ulp.as_ref(), flow)
+    }
 }
 
 #[inline]
@@ -705,6 +748,11 @@ impl<V: ByteSliceMut> LightweightMeta<V> for ValidGeneveOverV6<V> {
         self.inner_ulp.validate(rem_len)?;
 
         Ok(())
+    }
+
+    #[inline]
+    fn matches_flow(&self, flow: &InnerFlowId) -> bool {
+        flow_id_matches(Some(&self.inner_l3), Some(&self.inner_ulp), flow)
     }
 }
 

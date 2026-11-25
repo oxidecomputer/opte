@@ -316,6 +316,8 @@ pub trait LightweightMeta<T: ByteSlice>: Into<OpteMeta<T>> {
     /// identifies this packet's parent flow.
     fn flow(&self) -> InnerFlowId;
 
+    fn matches_flow(&self, flow: &InnerFlowId) -> bool;
+
     /// Returns the number of bytes occupied by the packet's outer encapsulation.
     fn encap_len(&self) -> u16;
 
