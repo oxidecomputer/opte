@@ -17,6 +17,7 @@
 #define	M_FWD_HDR_FMT  "%-12s %-6s %-39s %-39s\n"
 #define	M_FWD_LINE_FMT "%-12s %-6u %-39s %-39s\n"
 #define	M_FILT_FMT     "%-12s %-6u %-39s %-39s src=%-15s mode=%s\n"
+#define	M_DROP_FMT     "%-12s %-6u %-39s %-39s reason=%s\n"
 #define	DBG_LINE_FMT   "%-20s %-30s %s\n"
 
 /* Macro to reduce code duplication for group address formatting */
@@ -58,7 +59,7 @@ BEGIN {
 BEGIN
 /!suppress_output/
 {
-	printf(M_HDR_FMT, "EVENT", "VNI", "GROUP", "PORT/NEXTHOP");
+	printf(M_HDR_FMT, "EVENT", "VNI", "GROUP/DST", "PORT/NEXTHOP");
 }
 
 /* Multicast Tx function entry/exit (optional detailed debugging) */
@@ -91,7 +92,7 @@ mcast-tx
 /!suppress_output/
 {
 	if (num >= HEADER_REPRINT_INTERVAL) {
-		printf(M_HDR_FMT, "EVENT", "VNI", "GROUP", "PORT/NEXTHOP");
+		printf(M_HDR_FMT, "EVENT", "VNI", "GROUP/DST", "PORT/NEXTHOP");
 		num = 0;
 	}
 
@@ -116,7 +117,7 @@ mcast-rx
 /!suppress_output/
 {
 	if (num >= HEADER_REPRINT_INTERVAL) {
-		printf(M_HDR_FMT, "EVENT", "VNI", "GROUP", "PORT/NEXTHOP");
+		printf(M_HDR_FMT, "EVENT", "VNI", "GROUP/DST", "PORT/NEXTHOP");
 		num = 0;
 	}
 
@@ -146,7 +147,7 @@ mcast-local-delivery
 /!suppress_output/
 {
 	if (num >= HEADER_REPRINT_INTERVAL) {
-		printf(M_HDR_FMT, "EVENT", "VNI", "GROUP", "PORT/NEXTHOP");
+		printf(M_HDR_FMT, "EVENT", "VNI", "GROUP/DST", "PORT/NEXTHOP");
 		num = 0;
 	}
 
@@ -431,9 +432,8 @@ mcast-source-filtered {
 	@by_port[this->port] = count();
 	@filtered_by_mode[this->mode_str] = count();
 
-	/* Per-(event,scope,group,vni) drops for end-to-end loss attribution.
-	 * The scope names the address space of the group column: overlay for the
-	 * inner multicast group, underlay for the outer delivery address. */
+	/* The scope is overlay for the inner destination and underlay for the
+	 * outer delivery address. */
 	@drops["FILTERED", "overlay", this->dst_str, this->vni] = count();
 }
 
@@ -441,7 +441,7 @@ mcast-source-filtered
 /!suppress_output/
 {
 	if (num >= HEADER_REPRINT_INTERVAL) {
-		printf(M_HDR_FMT, "EVENT", "VNI", "GROUP", "PORT/NEXTHOP");
+		printf(M_HDR_FMT, "EVENT", "VNI", "GROUP/DST", "PORT/NEXTHOP");
 		num = 0;
 	}
 
@@ -506,6 +506,36 @@ mcast-no-fwd-entry
 	printf(M_LINE_FMT, "NOFWD", this->vni, "-", this->ul);
 }
 
+mcast-rx-drop {
+	/* arg0=af, arg1=inner_dst, arg2=vni, arg3=reason */
+	this->af = arg0;
+	this->dst_ptr = arg1;
+	this->vni = arg2;
+	this->reason = stringof(arg3);
+	this->dst_str = MCAST_GROUP_STR(this->af, this->dst_ptr);
+
+	/* Always track aggregations */
+	@by_event["RX_DROP"] = count();
+	@by_vni["RX_DROP", this->vni] = count();
+	@rx_drop_by_reason[this->reason] = count();
+
+	/* The address is the inner destination, which can be unicast. */
+	@drops["RX_DROP", "overlay", this->dst_str, this->vni] = count();
+}
+
+mcast-rx-drop
+/!suppress_output/
+{
+	if (num >= HEADER_REPRINT_INTERVAL) {
+		printf(M_HDR_FMT, "EVENT", "VNI", "GROUP/DST", "PORT/NEXTHOP");
+		num = 0;
+	}
+
+	printf(M_DROP_FMT, "RX_DROP", this->vni, this->dst_str, "-",
+		this->reason);
+	num++;
+}
+
 /* Print aggregated summary when the script ends (if enabled) */
 END
 /show_summary/
@@ -528,7 +558,9 @@ END
 	printa(@fwd_by_group_nh);
 	printf("\nSource filtering by mode:\n");
 	printa(@filtered_by_mode);
-	printf("\nDrops (event, scope, group, vni):\n");
+	printf("\nRx drops by reason:\n");
+	printa(@rx_drop_by_reason);
+	printf("\nDrops (event, scope, address, vni):\n");
 	printa(@drops);
 	printf("\nConfig ops:\n");
 	printa(@cfg_counts);

@@ -88,6 +88,9 @@ pub struct XdeStats {
     mcast_rx_pullup_fail: KStatU64,
     /// The number of multicast Rx packets dropped because the inner destination
     /// IP address is not multicast (malformed packet).
+    ///
+    /// Note: This is only counted for packets on the fleet VNI and on a sled
+    /// with at least one multicast subscriber.
     mcast_rx_bad_inner_dst: KStatU64,
     /// The number of multicast Tx packets blocked by source filtering.
     mcast_tx_source_filtered: KStatU64,
@@ -96,6 +99,15 @@ pub struct XdeStats {
     /// The number of multicast Tx packets not forwarded to a next hop because
     /// the aggregated source filter for that sled rejected the source.
     mcast_tx_fwd_source_filtered: KStatU64,
+    /// The number of Rx packets containing a multicast outer destination but
+    /// dropped because the Geneve VNI did not match the fleet multicast VNI.
+    ///
+    /// Note: This is counted whether or not this sled has multicast
+    /// subscribers.
+    mcast_rx_bad_vni: KStatU64,
+    /// The number of Rx packets dropped for having a multicast inner
+    /// destination with a unicast outer destination.
+    mcast_rx_unicast_outer: KStatU64,
 }
 
 impl XdeStats {
@@ -153,6 +165,14 @@ impl XdeStats {
 
     pub fn mcast_tx_fwd_source_filtered(&self) -> &KStatU64 {
         &self.mcast_tx_fwd_source_filtered
+    }
+
+    pub fn mcast_rx_bad_vni(&self) -> &KStatU64 {
+        &self.mcast_rx_bad_vni
+    }
+
+    pub fn mcast_rx_unicast_outer(&self) -> &KStatU64 {
+        &self.mcast_rx_unicast_outer
     }
 
     pub fn parse_error(&self, dir: Direction, err: &ParseError) {

@@ -224,19 +224,16 @@ and [RFD 488](https://rfd.shared.oxide.computer/rfd/488).
 
 All multicast traffic uses a single fleet‑level Geneve VNI
 (`DEFAULT_MULTICAST_VNI`, currently `77`) rather than per‑tenant VNIs.
-Mappings from overlay multicast groups to underlay multicast addresses
-are stored and validated under this VNI. (See `RFD 488` for the rationale behind
-fleet-level VNI.)
+M2P mappings are keyed by the overlay multicast group IP. See RFD 488 for
+the rationale for the fleet VNI.
 
 ==== Delivery Modes and Replication
 
 The `Replication` type is a Tx‑only instruction to switches encoded in the Oxide Geneve
 multicast option as a 2‑bit field in the top two bits of the option body's first byte.
-It tells the switch which ports to replicate the frame to on transmission. On Rx, OPTE
-ignores the replication field and performs local same‑sled delivery based purely on
-subscriptions. The replication mode is not an access control mechanism.
-
-OPTE always performs local same‑sled delivery for all replication modes and acts as a leaf:
+It tells the switch which ports to replicate the frame to on transmission.
+On Rx, XDE ignores the replication field. Local fanout uses the underlay
+group subscriptions and each member's source filter in all replication modes.
 
 * _External_ replicates to ports set for external multicast traffic. Switch decaps
   and replicates to front panel ports (egress to external networks, leaving the underlay).
@@ -255,9 +252,10 @@ address from M2P with multicast MAC (RFC 2464). All multicast uses fleet VNI 77.
 
 On Tx, the overlay layer encapsulates packets destined for multicast groups
 with a Geneve multicast option initially set to `External` replication mode.
-XDE's multicast Tx path (`xde_mc_tx`) first delivers the packet locally to
-all other ports on the same sled that have subscribed to the multicast group
-(within the same VNI), then consults the multicast forwarding table.
+XDE's multicast Tx path (`xde_mc_tx`) uses the underlay group to find
+subscribers on the sending sled. It passes a copy to each other local port
+whose subscription accepts the source, then consults the multicast
+forwarding table.
 
 For each next hop in the forwarding table, XDE creates a packet copy and updates its
 Geneve multicast option to match that next hop's configured replication mode.
@@ -270,12 +268,33 @@ option serves as a Tx-only instruction telling switches which port groups to rep
 
 OPTE acts as a leaf node and does not relay multicast traffic received from the underlay.
 
+OPTE rejects IPv4 fragments and IPv6 packets with a Fragment header on Tx
+and Rx. For multicast UDP, the datagram plus its IP headers must fit within
+the path MTU. The parser check was added in
+https://github.com/oxidecomputer/opte/pull/1056[OPTE #1056].
+
 Constraints & Validation::
 
-* M2P (multicast‑to‑physical) mappings must use `DEFAULT_MULTICAST_VNI`.
-* Any next hop that causes underlay forwarding must specify VNI 77.
+* Received multicast traffic must use `DEFAULT_MULTICAST_VNI`. XDE drops
+  multicast received on any other VNI, and any multicast inner destination
+  arriving with a unicast outer address.
+* Each multicast forwarding next hop must specify VNI `77`.
 * Underlay multicast addresses must be IPv6 admin-local multicast (`ff04::/16`)
   as defined in https://www.rfc-editor.org/rfc/rfc7346.html[RFC 7346].
+
+Firewall::
+
+XDE uses group membership and the per-member source filter to select
+receiving ports. Each copy then goes through the receiving port's VPC
+firewall. The `allow-internal-inbound` rule matches the VPC's VNI. Multicast
+packets use fleet VNI `77` and miss that rule even when both instances are
+in the same VPC.
+
+For multicast UDP, the receiving VPC needs an inbound allow that covers
+the receiving instances and the application's UDP destination port. The
+rule can filter on the sender IP or CIDR and also matches unicast with the
+same source and port. Private source addresses from in-rack guests can
+overlap across VPCs.
 
 === Layers
 
