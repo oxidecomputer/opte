@@ -94,19 +94,16 @@ pub const BOUNDARY_SERVICES_VNI: u32 = 99u32;
 /// Default VNI for rack-wide multicast groups (no VPC association).
 /// Must match Omicron's DEFAULT_MULTICAST_VNI.
 ///
-/// This is the only VNI currently supported for multicast. OPTE rejects
-/// multicast operations (M2P mappings and forwarding entries) that specify
-/// any other VNI.
+/// Each multicast forwarding next hop must use this VNI.
 ///
 /// M2P (multicast-to-underlay) mappings are keyed by multicast group, not
 /// the VNI. All multicast traffic currently shares one rack-wide namespace,
 /// and there is no per-VPC isolation of multicast addresses.
 ///
-/// On the inbound path, the overlay layer's `MulticastVniValidator` (see
-/// [`overlay`]) accepts a multicast packet whose Geneve VNI is either this
-/// value or the receiving port's own VPC VNI, and denies otherwise.
-/// [`EncapAction`] stamps this VNI on every outbound multicast packet, so
-/// nothing today actually hits the per-VPC branch.
+/// On the inbound path, multicast is accepted only on this VNI. XDE drops
+/// anything else before a port's UFT lookup, and `DecapAction` checks it again
+/// on a UFT miss; see [`overlay`] for the details. [`EncapAction`] sets this
+/// VNI on outbound multicast packets.
 ///
 /// [`overlay`]: crate::engine::overlay
 /// [`EncapAction`]: crate::engine::overlay::EncapAction

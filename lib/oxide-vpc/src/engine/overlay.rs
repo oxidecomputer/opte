@@ -75,13 +75,15 @@
 //! prevents new flows from establishing, while established ones keep
 //! encapsulating until they eventually age out.
 //!
-//! Rx from the underlay never reads the M2P table. XDE looks up subscribers
-//! by the outer IPv6 destination (the admin-local underlay group read from
-//! the outer header) while the packet is still encapsulated, applies each
-//! member's source filter, and delivers a copy to each remaining port. Each
-//! copy is then decapsulated by that port's inbound processing. This covers
-//! sends from guests on other sleds as well as traffic from outside the
-//! rack.
+//! On underlay Rx, XDE checks the fleet VNI before looking up subscribers
+//! by outer IPv6 destination. It passes a copy to the inbound pipeline of
+//! each port whose subscription accepts the source. This covers sends from
+//! guests on other sleds as well as traffic from outside the rack.
+//!
+//! The UFT is keyed on the inner flow, and a hit skips `DecapAction`. The
+//! VNI check in XDE runs before that lookup. XDE also rejects multicast
+//! inner destinations on the unicast path, as that path never checks
+//! subscriptions or source filters.
 //!
 //! M2P reaches Rx only through the subscribe and unsubscribe ioctls, which
 //! translate the overlay group a port names into the underlay group it
@@ -93,8 +95,8 @@
 //!  Tx  guest -> gateway -> EncapAction --M2P--> ff04::e9fc:1 -> switch (PRE)
 //!                                    deny when unmapped
 //!
-//!  Rx  ff04::e9fc:1 -> XDE subscriptions + source filter -> per-port copy
-//!                       -> port inbound (decap) -> guest
+//!  Rx  ff04::e9fc:1 -> XDE VNI check + subscriptions + source filter
+//!                       -> per-port copy -> port inbound (decap) -> guest
 //!                       M2P used at (un)subscribe time (not here)
 //! ```
 //!
@@ -169,8 +171,6 @@ use opte::engine::rule::GenHtError;
 use opte::engine::rule::GenHtResult;
 use opte::engine::rule::HdrTransform;
 use opte::engine::rule::MappingResource;
-use opte::engine::rule::MetaAction;
-use opte::engine::rule::ModMetaResult;
 use opte::engine::rule::Resource;
 use opte::engine::rule::ResourceEntry;
 use opte::engine::rule::Rule;
@@ -199,12 +199,8 @@ pub fn setup(
     // Action Index 1
     let decap = Action::Static(Arc::new(DecapAction::new()));
 
-    // Action Index 2 - Multicast VNI validator
-    let vni_validator =
-        Action::Meta(Arc::new(MulticastVniValidator::new(cfg.vni)));
-
     let actions = LayerActions {
-        actions: vec![encap, decap, vni_validator],
+        actions: vec![encap, decap],
         default_in: DefaultAction::Deny,
         default_out: DefaultAction::Deny,
     };
@@ -215,13 +211,10 @@ pub fn setup(
     let encap_rule = Rule::match_any(1, layer.action(0).unwrap());
     layer.add_rule(Direction::Out, encap_rule);
 
-    // Inbound: decapsulation (priority 1 - runs first, sets ACTION_META_VNI)
+    // Decap checks the fleet VNI for multicast and sets `VniTag` on accepted
+    // packets without the Geneve External option.
     let decap_rule = Rule::match_any(1, layer.action(1).unwrap());
     layer.add_rule(Direction::In, decap_rule);
-
-    // Inbound: VNI validation (priority 2 - runs after decap)
-    let vni_check_rule = Rule::match_any(2, layer.action(2).unwrap());
-    layer.add_rule(Direction::In, vni_check_rule);
 
     // NOTE The First/Last positions cannot fail; perhaps I should
     // improve the API to avoid the unwrap().
@@ -661,7 +654,7 @@ impl StaticAction for DecapAction {
         &self,
         // The decap action is only used for inbound.
         _dir: Direction,
-        _flow_id: &InnerFlowId,
+        flow_id: &InnerFlowId,
         pkt_meta: &MblkPacketData,
         action_meta: &mut ActionMeta,
     ) -> GenHtResult {
@@ -691,6 +684,12 @@ impl StaticAction for DecapAction {
             }
         };
 
+        if flow_id.dst_ip().is_multicast()
+            && vni.as_u32() != DEFAULT_MULTICAST_VNI
+        {
+            return Ok(AllowOrDeny::Deny);
+        }
+
         // We only conditionally add this metadata because the
         // `Address::VNI` filter uses it to select VPC-originated
         // traffic.
@@ -712,67 +711,6 @@ impl StaticAction for DecapAction {
 
     fn implicit_preds(&self) -> (Vec<Predicate>, Vec<DataPredicate>) {
         (vec![], vec![])
-    }
-}
-
-/// Validate VNI for inbound multicast traffic in the overlay layer.
-///
-/// All outbound multicast packets are currently encapsulated with VNI 77
-/// (DEFAULT_MULTICAST_VNI) for fleet-wide delivery. See [`EncapAction::gen_ht`].
-///
-/// ## Validation Policy on Rx Path
-/// This validator accepts multicast packets with either of two VNI values:
-/// - **VNI 77 (DEFAULT_MULTICAST_VNI)**: Fleet-wide multicast, accepted by all
-///   ports regardless of VPC, giving rack-wide delivery.
-/// - **Guest's VPC VNI**: reserved for per-VPC multicast isolation, which no
-///   current encapsulation exercises.
-///
-/// The validator enforces VPC isolation by rejecting multicast packets with
-/// VNI values that don't match either the fleet-wide VNI or this port's VPC.
-struct MulticastVniValidator {
-    my_vni: Vni,
-}
-
-impl MulticastVniValidator {
-    fn new(vni: Vni) -> Self {
-        Self { my_vni: vni }
-    }
-}
-
-impl MetaAction for MulticastVniValidator {
-    fn mod_meta(
-        &self,
-        flow: &InnerFlowId,
-        action_meta: &mut ActionMeta,
-    ) -> ModMetaResult {
-        // Only validate if this is multicast traffic
-        if !flow.dst_ip().is_multicast() {
-            return Ok(AllowOrDeny::Allow(()));
-        }
-
-        // Check VNI from action metadata (set by DecapAction)
-        if let Ok(VniTag(pkt_vni)) = action_meta.get_typed() {
-            let mcast_vni = Vni::new(DEFAULT_MULTICAST_VNI).unwrap();
-            // Allow if VNI matches this VPC or fleet-wide multicast VNI
-            if pkt_vni == self.my_vni || pkt_vni == mcast_vni {
-                return Ok(AllowOrDeny::Allow(()));
-            }
-            // VNI mismatch or parse error - deny
-            return Ok(AllowOrDeny::Deny);
-        }
-        // No VNI in metadata means external packet - allow
-        // (external packets don't have ACTION_META_VNI set per DecapAction logic)
-        Ok(AllowOrDeny::Allow(()))
-    }
-
-    fn implicit_preds(&self) -> (Vec<Predicate>, Vec<DataPredicate>) {
-        (vec![], vec![])
-    }
-}
-
-impl fmt::Display for MulticastVniValidator {
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        write!(f, "mcast-vni-validator")
     }
 }
 

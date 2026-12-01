@@ -5412,6 +5412,76 @@ fn test_tcp_multicast_denied() {
 }
 
 #[test]
+fn test_inbound_multicast_vni_validation() {
+    let g1_cfg = g1_cfg();
+    let mut g1 = oxide_net_setup("g1_port", &g1_cfg, None, None);
+    g1.port.start();
+    set!(g1, "port_state=running");
+
+    let req = AddFwRuleReq {
+        port_name: g1.port.name().to_string(),
+        rule: "dir=in action=allow priority=10 protocol=UDP".parse().unwrap(),
+    };
+    firewall::add_fw_rule(&mut g1.port, &req).unwrap();
+
+    let mcast_group: Ipv4Addr = "224.1.2.3".parse().unwrap();
+    let mcast_vni = Vni::new(oxide_vpc::api::DEFAULT_MULTICAST_VNI).unwrap();
+    let bad_vni = Vni::new(g1_cfg.vni.as_u32() + 1).unwrap();
+    assert_ne!(bad_vni, mcast_vni);
+
+    let sender_phys = TestIpPhys {
+        ip: Ipv6Addr::from_const([0xfd00, 0, 0, 0, 0, 0, 0, 0x99]),
+        mac: MacAddr::from([0xa8, 0x40, 0x25, 0x00, 0x00, 0x99]),
+        vni: mcast_vni,
+    };
+
+    let mcast_pkt = |src_port: u16, vni: Vni| {
+        let eth = Ethernet {
+            destination: mcast_group.multicast_mac().unwrap(),
+            source: MacAddr::from([0xa8, 0x40, 0x25, 0xfa, 0x00, 0x99]),
+            ethertype: Ethertype::IPV4,
+        };
+        let ip = Ipv4 {
+            source: "172.30.0.99".parse().unwrap(),
+            destination: mcast_group,
+            protocol: IngotIpProto::UDP,
+            total_len: (Ipv4::MINIMUM_LENGTH + Udp::MINIMUM_LENGTH) as u16,
+            ..Default::default()
+        };
+        let udp = Udp {
+            source: src_port,
+            destination: 5000,
+            length: Udp::MINIMUM_LENGTH as u16,
+            ..Default::default()
+        };
+        let dst_phys = TestIpPhys {
+            ip: Ipv6Addr::from_const([0xff04, 0, 0, 0, 0, 0, 0xe001, 0x0203]),
+            mac: MacAddr::from([0x33, 0x33, 0xe0, 0x01, 0x02, 0x03]),
+            vni,
+        };
+        encap(ulp_pkt(eth, ip, udp, &[]), sender_phys, dst_phys)
+    };
+
+    for (src_port, vni) in [(40000, bad_vni), (40001, g1_cfg.vni)] {
+        let mut pkt_m = mcast_pkt(src_port, vni);
+        let pkt = parse_inbound(&mut pkt_m, VpcParser {}).unwrap();
+        let res = g1.port.process(In, pkt);
+        assert_drop!(
+            res,
+            DropReason::Layer { name: "overlay", reason: DenyReason::Action }
+        );
+    }
+
+    let mut pkt_m = mcast_pkt(40002, mcast_vni);
+    let pkt = parse_inbound(&mut pkt_m, VpcParser {}).unwrap();
+    let res = g1.port.process(In, pkt);
+    assert!(
+        matches!(res, Ok(Modified(_))),
+        "expected Modified for multicast on VNI {mcast_vni}, got {res:?}"
+    );
+}
+
+#[test]
 fn test_drop_on_unknown_critical_option() {
     // Ensure packets with unknown critical Geneve options are rejected during
     // inbound parsing (fail-closed on unrecognised critical options).
