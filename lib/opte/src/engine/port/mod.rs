@@ -49,6 +49,7 @@ use super::tcp::KEEPALIVE_EXPIRE_TTL;
 use super::tcp::TIME_WAIT_EXPIRE_TTL;
 use super::tcp_state::TcpFlowState;
 use super::tcp_state::TcpFlowStateError;
+use super::tcp_state::TcpSegmentInfo;
 use crate::ExecCtx;
 use crate::api::DumpLayerResp;
 use crate::api::DumpTcpFlowsResp;
@@ -97,6 +98,7 @@ use core::ops::Deref;
 use core::result;
 use core::sync::atomic::AtomicBool;
 use core::sync::atomic::AtomicU8;
+use core::sync::atomic::AtomicU64;
 use core::sync::atomic::Ordering;
 #[cfg(any(feature = "std", test))]
 use core::time::Duration;
@@ -1381,7 +1383,8 @@ impl<N: NetworkImpl> Port<N> {
         // with their higher-level flow entries in `associate_lfts_upstack`.
         // The lock order we have here is, holding at most one of each:
         //
-        // layer/flow table -> uft inner -> tcp inner -> lft lifetime
+        // layer/flow table -> uft inner -> tcp guest -> tcp remote
+        //   -> lft lifetime
         //
         // The goal is to take only a read lock on the relevant UFT, and fall
         // back to write locks whenever we have invalid state which must be
@@ -3040,10 +3043,10 @@ impl<N: NetworkImpl> Port<N> {
         // connected to a `Dead` TCP flow.
         //
         // Also, this declaration *must remain here, outside of the `if let`
-        // block*. Otherwise, the lock on `TcpFlowEntryState::inner` will be
-        // held for the entirety of that scope, and we will violate the lock
+        // block*. Otherwise, the remote-direction lock will be held for
+        // the entirety of that scope, and we will violate the lock
         // ordering detailed in `Port::process`.
-        let ufid_in = removed.state().inner.lock().inbound_ufid;
+        let ufid_in = removed.state().inbound_ufid();
         if let Some(ufid_in) = ufid_in {
             let mut uft = self.uft_in.write();
             if let Some(found_entry) = uft.get(&ufid_in)
@@ -3176,52 +3179,17 @@ impl<N: NetworkImpl> Port<N> {
         flow_id: &InnerFlowId,
         pkt_len: u64,
     ) -> result::Result<TcpState, TcpNewFlowNeeded> {
-        let tcp_flow = el.state();
-        let mut tfes = tcp_flow.inner.lock();
-        match dir {
-            Direction::In => {
-                tfes.segs_in += 1;
-                tfes.bytes_in += pkt_len;
-
-                // We need to store the UFID of the inbound packet
-                // before it was processed so that we can retire the
-                // correct UFT/LFT entries upon connection
-                // termination.
-                tfes.inbound_ufid = Some(*flow_id);
-            }
-            Direction::Out => {
-                tfes.segs_out += 1;
-                tfes.bytes_out += pkt_len;
-            }
-        }
-
-        let tcp_state = &mut tfes.tcp_state;
-
-        // `mark_dead` will lock `tcp_flow.inner` to access the list of
-        // parents attached to the flow lifetime. We need to release our lock
-        // if we need to make the flow as terminated.
-        let res = tcp_state.process(self.name_cstr(), dir, el.id(), tcp);
-
-        // Keep the external copy of the state in sync.
-        tcp_flow.state.store(tfes.tcp_state_raw(), Ordering::Relaxed);
-
-        match res {
-            Ok(TcpState::Closed) => {
-                drop(tfes);
-                el.mark_dead();
-                Ok(TcpState::Closed)
-            }
-            Ok(v) => Ok(v),
-            Err(TcpFlowStateError::NewFlow { .. }) => {
-                drop(tfes);
-                el.mark_dead();
-                Err(TcpNewFlowNeeded)
-            }
-            Err(e @ TcpFlowStateError::UnexpectedSegment { state, .. }) => {
-                self.tcp_err_probe(dir, None, flow_id, e.to_string());
-                Ok(state)
-            }
-        }
+        el.state().commit_tcp_segment(
+            el,
+            self.name_cstr(),
+            tcp,
+            dir,
+            flow_id,
+            pkt_len,
+            |error| {
+                self.tcp_err_probe(dir, None, flow_id, error.to_string());
+            },
+        )
     }
 }
 
@@ -3256,32 +3224,129 @@ pub enum Pos {
     After(&'static str),
 }
 
-/// An entry in the TCP flow table.
-#[derive(Clone, Debug)]
-pub struct TcpFlowEntryStateInner<Id: FlowId> {
-    // This must be the UFID of inbound traffic _as it arrives_ from
-    // the network, not after it's processed.
-    //
-    // The outbound UFID is stored in the outer `FlowEntry`.
-    inbound_ufid: Option<Id>,
-    tcp_state: TcpFlowState,
-    segs_in: u64,
+/// Guest-direction record. An Established TX update locks only this.
+struct TcpGuestRecord {
+    guest_seq: Option<u32>,
+    guest_ack: Option<u32>,
     segs_out: u64,
-    bytes_in: u64,
     bytes_out: u64,
-
-    inbound_parents: Vec<Arc<dyn FlowEntryInfo>>,
     outbound_parents: Vec<Arc<dyn FlowEntryInfo>>,
 }
 
-pub(super) struct TcpFlowEntryState {
-    inner: KMutex<TcpFlowEntryStateInner<InnerFlowId>>,
+/// Remote-direction record. An Established RX update locks only this.
+struct TcpRemoteRecord {
+    remote_seq: Option<u32>,
+    remote_ack: Option<u32>,
+    segs_in: u64,
+    bytes_in: u64,
+    inbound_ufid: Option<InnerFlowId>,
+    inbound_parents: Vec<Arc<dyn FlowEntryInfo>>,
+}
 
-    /// A copy of the current state for use in eviction/expiry scoring. This
-    /// prevents these methods from needing to violate the overall lock order.
-    ///
-    /// This value is updated with the lock `inner` held.
+/// One directional mutex, padded so the two locks do not share a line.
+#[repr(C, align(128))]
+struct TcpGuestLock {
+    mutex: KMutex<TcpGuestRecord>,
+}
+
+/// One directional mutex, padded so the two locks do not share a line.
+#[repr(C, align(128))]
+struct TcpRemoteLock {
+    mutex: KMutex<TcpRemoteRecord>,
+}
+
+/// FSM mirror and admission epoch.
+///
+/// Established updates only load this line. A transition, or
+/// [`FlowState::discard_speculative_snapshots`], stores it while both
+/// directional locks are held.
+#[repr(C, align(128))]
+struct TcpSharedLine {
     state: AtomicU8,
+    epoch: AtomicU64,
+}
+
+#[cfg(test)]
+struct TcpPathStats {
+    fast_commits: AtomicU64,
+    fast_rejects: AtomicU64,
+    slow_commits: AtomicU64,
+}
+
+#[cfg(test)]
+static TCP_PATH_STATS: TcpPathStats = TcpPathStats {
+    fast_commits: AtomicU64::new(0),
+    fast_rejects: AtomicU64::new(0),
+    slow_commits: AtomicU64::new(0),
+};
+
+/// Runs after the Established fast path has sampled the epoch and
+/// before it takes its directional lock. Tests use this to change the
+/// FSM or kill the flow inside that window.
+#[cfg(test)]
+static TCP_ADMISSION_HOOK: std::sync::Mutex<
+    Option<Arc<dyn Fn() + Send + Sync>>,
+> = std::sync::Mutex::new(None);
+
+#[cfg(test)]
+fn run_tcp_admission_hook() {
+    let hook = {
+        let guard =
+            TCP_ADMISSION_HOOK.lock().unwrap_or_else(|err| err.into_inner());
+        guard.clone()
+    };
+    if let Some(hook) = hook {
+        hook();
+    }
+}
+
+fn tcp_state_to_raw(state: TcpState) -> u8 {
+    match state {
+        TcpState::Closed => 0,
+        TcpState::Listen => 1,
+        TcpState::SynSent => 2,
+        TcpState::SynRcvd => 3,
+        TcpState::Established => 4,
+        TcpState::CloseWait => 5,
+        TcpState::LastAck => 6,
+        TcpState::FinWait1 => 7,
+        TcpState::FinWait2 => 8,
+        TcpState::TimeWait => 9,
+    }
+}
+
+fn tcp_state_from_raw(raw: u8) -> TcpState {
+    match raw {
+        0 => TcpState::Closed,
+        1 => TcpState::Listen,
+        2 => TcpState::SynSent,
+        3 => TcpState::SynRcvd,
+        4 => TcpState::Established,
+        5 => TcpState::CloseWait,
+        6 => TcpState::LastAck,
+        7 => TcpState::FinWait1,
+        8 => TcpState::FinWait2,
+        9 => TcpState::TimeWait,
+        _ => unreachable!("TCP state update/init stored illegal value"),
+    }
+}
+
+/// The caller must construct a new TCP flow entry for this packet.
+#[derive(Debug)]
+struct TcpNewFlowNeeded;
+
+/// TCP flow state split by direction.
+///
+/// An Established segment that cannot change the FSM takes one lock:
+/// TX takes [`Self::guest`], RX takes [`Self::remote`]. Any segment
+/// that can change the FSM, that reads the other direction, or that
+/// follows a failed admission check takes `guest` and then `remote`.
+/// The two locks and the shared line are on separate cache lines.
+#[repr(C)]
+pub(super) struct TcpFlowEntryState {
+    guest: TcpGuestLock,
+    remote: TcpRemoteLock,
+    shared: TcpSharedLine,
 }
 
 impl TcpFlowEntryState {
@@ -3290,107 +3355,353 @@ impl TcpFlowEntryState {
         tcp_state: TcpFlowState,
         bytes_in: u64,
     ) -> Self {
-        let inner = TcpFlowEntryStateInner {
-            inbound_ufid: Some(inbound_ufid),
-            tcp_state,
-            segs_in: 1,
-            segs_out: 0,
-            bytes_in,
-            bytes_out: 0,
-
-            inbound_parents: vec![],
-            outbound_parents: vec![],
-        };
-        let state = AtomicU8::from(inner.tcp_state_raw());
-        Self { inner: KMutex::new(inner), state }
+        Self::from_parts(tcp_state, 0, 0, 1, bytes_in, Some(inbound_ufid))
     }
 
     fn new_outbound(tcp_state: TcpFlowState, bytes_out: u64) -> Self {
-        let inner = TcpFlowEntryStateInner {
-            inbound_ufid: None,
-            tcp_state,
-            segs_in: 0,
-            segs_out: 1,
-            bytes_in: 0,
-            bytes_out,
+        Self::from_parts(tcp_state, 1, bytes_out, 0, 0, None)
+    }
 
-            inbound_parents: vec![],
-            outbound_parents: vec![],
-        };
-        let state = AtomicU8::from(inner.tcp_state_raw());
-        Self { inner: KMutex::new(inner), state }
+    fn from_parts(
+        tcp_state: TcpFlowState,
+        segs_out: u64,
+        bytes_out: u64,
+        segs_in: u64,
+        bytes_in: u64,
+        inbound_ufid: Option<InnerFlowId>,
+    ) -> Self {
+        Self {
+            guest: TcpGuestLock {
+                mutex: KMutex::new(TcpGuestRecord {
+                    guest_seq: tcp_state.guest_seq(),
+                    guest_ack: tcp_state.guest_ack(),
+                    segs_out,
+                    bytes_out,
+                    outbound_parents: vec![],
+                }),
+            },
+            remote: TcpRemoteLock {
+                mutex: KMutex::new(TcpRemoteRecord {
+                    remote_seq: tcp_state.remote_seq(),
+                    remote_ack: tcp_state.remote_ack(),
+                    segs_in,
+                    bytes_in,
+                    inbound_ufid,
+                    inbound_parents: vec![],
+                }),
+            },
+            shared: TcpSharedLine {
+                state: AtomicU8::new(tcp_state_to_raw(tcp_state.tcp_state())),
+                epoch: AtomicU64::new(0),
+            },
+        }
     }
 
     /// Get the current FSM state of the TCP flow.
     ///
-    /// This method does not lock the TCP flow state, making it safe to use in
-    /// eviction priority calculations.
+    /// This method does not lock the TCP flow state, making it safe to
+    /// use in eviction priority calculations.
     fn tcp_state(&self) -> TcpState {
-        match self.state.load(Ordering::Relaxed) {
-            0 => TcpState::Closed,
-            1 => TcpState::Listen,
-            2 => TcpState::SynSent,
-            3 => TcpState::SynRcvd,
-            4 => TcpState::Established,
-            5 => TcpState::CloseWait,
-            6 => TcpState::LastAck,
-            7 => TcpState::FinWait1,
-            8 => TcpState::FinWait2,
-            9 => TcpState::TimeWait,
-            _ => unreachable!("TCP state update/init stored illegal value"),
+        tcp_state_from_raw(self.shared.state.load(Ordering::Relaxed))
+    }
+
+    /// Inbound UFID, under the remote lock only.
+    ///
+    /// Callers that next take a UFT lock must drop this guard first.
+    /// Binding the `Option` to a local does that.
+    fn inbound_ufid(&self) -> Option<InnerFlowId> {
+        self.remote.mutex.lock().inbound_ufid
+    }
+
+    fn snapshot(&self) -> (TcpFlowState, u64, u64, u64, u64, u64) {
+        let guest = self.guest.mutex.lock();
+        let remote = self.remote.mutex.lock();
+        let state = TcpFlowState::from_stored(
+            self.tcp_state(),
+            guest.guest_seq,
+            guest.guest_ack,
+            remote.remote_seq,
+            remote.remote_ack,
+        );
+        (
+            state,
+            self.shared.epoch.load(Ordering::Relaxed),
+            remote.segs_in,
+            guest.segs_out,
+            remote.bytes_in,
+            guest.bytes_out,
+        )
+    }
+
+    /// Run `body` on the parent list for `dir`, holding that lock.
+    fn with_parent_slot<R>(
+        &self,
+        dir: Direction,
+        body: impl FnOnce(&mut Vec<Arc<dyn FlowEntryInfo>>) -> R,
+    ) -> R {
+        match dir {
+            Direction::In => {
+                let mut remote = self.remote.mutex.lock();
+                body(&mut remote.inbound_parents)
+            }
+            Direction::Out => {
+                let mut guest = self.guest.mutex.lock();
+                body(&mut guest.outbound_parents)
+            }
+        }
+    }
+
+    /// Apply one segment to an installed flow.
+    ///
+    /// Established traffic that cannot change the FSM updates one
+    /// direction. The fast path samples the admission epoch, then
+    /// takes its lock and samples the epoch again. A FIN, RST, failed
+    /// recheck, or `mark_dead` takes both locks in guest-then-remote
+    /// order and bumps the epoch, so the fast path recomputes instead
+    /// of writing a stale Established decision.
+    #[allow(clippy::too_many_arguments)]
+    fn commit_tcp_segment<V, F>(
+        &self,
+        entry: &FlowEntry<Self>,
+        port: &CStr,
+        tcp: &impl TcpRef<V>,
+        dir: Direction,
+        flow_id: &InnerFlowId,
+        pkt_len: u64,
+        on_error: F,
+    ) -> result::Result<TcpState, TcpNewFlowNeeded>
+    where
+        V: ByteSlice,
+        F: FnMut(&TcpFlowStateError),
+    {
+        let segment = TcpSegmentInfo {
+            flags: tcp.flags(),
+            seq: tcp.sequence(),
+            ack: tcp.acknowledgement(),
+        };
+        if let Some(done) =
+            self.try_established_fast(entry, dir, flow_id, &segment, pkt_len)
+        {
+            return done;
+        }
+        self.publish_under_both_locks(
+            entry, port, &segment, dir, flow_id, pkt_len, on_error,
+        )
+    }
+
+    /// Established self-update under one directional lock.
+    ///
+    /// Returns `None` when the segment is not an Established
+    /// self-update, or when the epoch, FSM, or liveness changed before
+    /// the directional lock was held. The caller then takes both locks.
+    fn try_established_fast(
+        &self,
+        entry: &FlowEntry<Self>,
+        dir: Direction,
+        flow_id: &InnerFlowId,
+        segment: &TcpSegmentInfo,
+        pkt_len: u64,
+    ) -> Option<result::Result<TcpState, TcpNewFlowNeeded>> {
+        let flags = segment.flags;
+        if flags.intersects(
+            ingot::tcp::TcpFlags::RST
+                | ingot::tcp::TcpFlags::FIN
+                | ingot::tcp::TcpFlags::SYN,
+        ) {
+            return None;
+        }
+        let epoch = self.shared.epoch.load(Ordering::Acquire);
+        if self.tcp_state() != TcpState::Established || entry.is_killed() {
+            return None;
+        }
+        #[cfg(test)]
+        run_tcp_admission_hook();
+
+        let admitted = match dir {
+            Direction::Out => {
+                let mut guest = self.guest.mutex.lock();
+                if self.fast_path_still_valid(entry, epoch) {
+                    guest.guest_seq = Some(segment.seq);
+                    if flags.contains(ingot::tcp::TcpFlags::ACK) {
+                        guest.guest_ack = Some(segment.ack);
+                    }
+                    guest.segs_out += 1;
+                    guest.bytes_out += pkt_len;
+                    true
+                } else {
+                    false
+                }
+            }
+            Direction::In => {
+                let mut remote = self.remote.mutex.lock();
+                if self.fast_path_still_valid(entry, epoch) {
+                    remote.remote_seq = Some(segment.seq);
+                    if flags.contains(ingot::tcp::TcpFlags::ACK) {
+                        remote.remote_ack = Some(segment.ack);
+                    }
+                    remote.segs_in += 1;
+                    remote.bytes_in += pkt_len;
+                    remote.inbound_ufid = Some(*flow_id);
+                    true
+                } else {
+                    false
+                }
+            }
+        };
+        if admitted {
+            self.note_fast_commit();
+            Some(Ok(TcpState::Established))
+        } else {
+            self.note_fast_reject();
+            None
+        }
+    }
+
+    /// True when the sampled Established decision is still current.
+    ///
+    /// Called with the directional lock held. A global transition needs
+    /// both locks, so it cannot change the FSM or the epoch until this
+    /// lock is released.
+    fn fast_path_still_valid(
+        &self,
+        entry: &FlowEntry<Self>,
+        epoch: u64,
+    ) -> bool {
+        self.shared.epoch.load(Ordering::Acquire) == epoch
+            && self.tcp_state() == TcpState::Established
+            && !entry.is_killed()
+    }
+
+    /// Hold both directional locks for the whole decision and publish.
+    ///
+    /// This is the path for FIN, RST, any other FSM change, a segment
+    /// whose decision reads the other direction, and an Established
+    /// attempt whose admission check failed.
+    #[allow(clippy::too_many_arguments)]
+    fn publish_under_both_locks<F>(
+        &self,
+        entry: &FlowEntry<Self>,
+        port: &CStr,
+        segment: &TcpSegmentInfo,
+        dir: Direction,
+        flow_id: &InnerFlowId,
+        pkt_len: u64,
+        mut on_error: F,
+    ) -> result::Result<TcpState, TcpNewFlowNeeded>
+    where
+        F: FnMut(&TcpFlowStateError),
+    {
+        let mut guest = self.guest.mutex.lock();
+        let mut remote = self.remote.mutex.lock();
+        let mut local = TcpFlowState::from_stored(
+            self.tcp_state(),
+            guest.guest_seq,
+            guest.guest_ack,
+            remote.remote_seq,
+            remote.remote_ack,
+        );
+        let transition = local.speculate(segment, dir, entry.id(), pkt_len);
+        remote.segs_in += transition.counters.segs_in;
+        guest.segs_out += transition.counters.segs_out;
+        remote.bytes_in += transition.counters.bytes_in;
+        guest.bytes_out += transition.counters.bytes_out;
+        if let Direction::In = dir {
+            remote.inbound_ufid = Some(*flow_id);
+        }
+        let res = local.publish(port, entry.id(), &transition);
+        guest.guest_seq = local.guest_seq();
+        guest.guest_ack = local.guest_ack();
+        remote.remote_seq = local.remote_seq();
+        remote.remote_ack = local.remote_ack();
+        self.shared
+            .state
+            .store(tcp_state_to_raw(local.tcp_state()), Ordering::Relaxed);
+        // Release pairs with the fast path's Acquire load. The store
+        // happens before either directional lock is released.
+        self.shared.epoch.fetch_add(1, Ordering::Release);
+        if let Some(error) = transition.error_probe.as_ref() {
+            on_error(error);
+        }
+        drop(remote);
+        drop(guest);
+        self.note_slow_commit();
+        Self::finish_terminal(entry, res)
+    }
+
+    fn finish_terminal(
+        entry: &FlowEntry<Self>,
+        res: result::Result<TcpState, TcpFlowStateError>,
+    ) -> result::Result<TcpState, TcpNewFlowNeeded> {
+        // `mark_dead` takes both directional locks. The caller has
+        // already dropped them.
+        match res {
+            Ok(TcpState::Closed) => {
+                entry.mark_dead();
+                Ok(TcpState::Closed)
+            }
+            Ok(state) => Ok(state),
+            Err(TcpFlowStateError::NewFlow { .. }) => {
+                entry.mark_dead();
+                Err(TcpNewFlowNeeded)
+            }
+            Err(TcpFlowStateError::UnexpectedSegment { state, .. }) => {
+                Ok(state)
+            }
+        }
+    }
+
+    fn note_fast_commit(&self) {
+        #[cfg(test)]
+        {
+            TCP_PATH_STATS.fast_commits.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    fn note_fast_reject(&self) {
+        #[cfg(test)]
+        {
+            TCP_PATH_STATS.fast_rejects.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    fn note_slow_commit(&self) {
+        #[cfg(test)]
+        {
+            TCP_PATH_STATS.slow_commits.fetch_add(1, Ordering::Relaxed);
         }
     }
 }
 
-impl<Id: FlowId> TcpFlowEntryStateInner<Id> {
-    fn tcp_state_raw(&self) -> u8 {
-        match self.tcp_state.tcp_state() {
-            TcpState::Closed => 0,
-            TcpState::Listen => 1,
-            TcpState::SynSent => 2,
-            TcpState::SynRcvd => 3,
-            TcpState::Established => 4,
-            TcpState::CloseWait => 5,
-            TcpState::LastAck => 6,
-            TcpState::FinWait1 => 7,
-            TcpState::FinWait2 => 8,
-            TcpState::TimeWait => 9,
-        }
-    }
-}
-
-/// The caller must construct a new TCP flow entry for this packet.
-struct TcpNewFlowNeeded;
-
-/// Install all parent-child links between a UFT entry, the LFT entries which
-/// underpin it, and the TCP flow state entry if present.
+/// Install all parent-child links between a UFT entry, the LFT entries
+/// which underpin it, and the TCP flow state entry if present.
 fn associate_lfts_upstack(
     uft: &Arc<FlowEntry<UftEntry<InnerFlowId>>>,
     dir: Direction,
     _table_hold: &mut FlowTable<UftEntry<InnerFlowId>>,
 ) -> core::result::Result<(), FlowTableAddError> {
-    // `_table_hold` exists purely so that we can prove, for `process`, that
-    // a UFT read will *never* see a UFT entry in a larval state.
+    // `_table_hold` exists purely so that we can prove, for `process`,
+    // that a UFT read will *never* see a UFT entry in a larval state.
     uft.mark_ready();
     uft.state().ready.store(true, Ordering::Relaxed);
 
     // The goal here is to provide each LFT hit with three children where
     // possible. These are each UFT entry and, when it exists, the TCP flow
-    // entry. What this means in practice is that while either is present, the
-    // LFTs should be immune to timer-driven expiry. They are *not* immune to
-    // explicit eviction.
+    // entry. What this means in practice is that while either is present,
+    // the LFTs should be immune to timer-driven expiry. They are *not*
+    // immune to explicit eviction.
     //
     // We don't arrange the UFT as a parent of the TCP flow entry because
-    // this would cause the existence of the flow table entry to hold the UFT
-    // entry in place even if the flow is mostly idle. This also sets us up for
-    // being able to have different eviction policies, table sizes, and timers
-    // on the UFT to keep it a small cache without breaking flows.
+    // this would cause the existence of the flow table entry to hold the
+    // UFT entry in place even if the flow is mostly idle. This also sets
+    // us up for being able to have different eviction policies, table
+    // sizes, and timers on the UFT to keep it a small cache without
+    // breaking flows.
     //
-    // All of the LFT entries, and the TCP entry, have a hold on their state
-    // placed by the packet. While this is in place, no thread will attempt
-    // to check the eviction score of (and certainly not evict) any of these
-    // entries. We remove the holds once the parent/child lists of each are in
-    // a consistent state.
+    // All of the LFT entries, and the TCP entry, have a hold on their
+    // state placed by the packet. While this is in place, no thread will
+    // attempt to check the eviction score of (and certainly not evict)
+    // any of these entries. We remove the holds once the parent/child
+    // lists of each are in a consistent state.
     let uft_dyn: Arc<dyn FlowEntryInfo> = Arc::clone(uft) as _;
     for lft in &uft.state().parents {
         lft.push_child(&uft_dyn)?;
@@ -3399,22 +3710,18 @@ fn associate_lfts_upstack(
     if let Some(tcp) = uft.state().tcp_flow.as_ref().and_then(Weak::upgrade) {
         let tcp_dyn: Arc<dyn FlowEntryInfo> = Arc::clone(&tcp) as _;
         let mut parents = uft.state().parents.clone();
-        let mut inner = tcp.state().inner.lock();
-        let new_parent_slot = match dir {
-            Direction::In => &mut inner.inbound_parents,
-            Direction::Out => &mut inner.outbound_parents,
-        };
-
-        core::mem::swap(new_parent_slot, &mut parents);
-        let old_parents = parents;
-        for old_lft in old_parents {
-            old_lft.remove_child(&tcp_dyn);
-        }
-        for new_lft in new_parent_slot {
-            new_lft.push_child(&tcp_dyn)?;
-        }
-
-        tcp.mark_ready();
+        tcp.state().with_parent_slot(dir, |slot| {
+            core::mem::swap(slot, &mut parents);
+            let old_parents = parents;
+            for old_lft in old_parents {
+                old_lft.remove_child(&tcp_dyn);
+            }
+            for new_lft in &mut *slot {
+                new_lft.push_child(&tcp_dyn)?;
+            }
+            tcp.mark_ready();
+            Ok(())
+        })?;
     }
 
     // Now that each LFT has all its parent-child relationships set up,
@@ -3429,24 +3736,34 @@ fn associate_lfts_upstack(
 
 impl core::fmt::Debug for TcpFlowEntryState {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let inner = self.inner.lock();
-        core::fmt::Debug::fmt(&*inner, f)
-    }
-}
-
-impl<Id: FlowId> Display for TcpFlowEntryStateInner<Id> {
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        match &self.inbound_ufid {
-            None => write!(f, "None {}", self.tcp_state),
-            Some(ufid) => write!(f, "{ufid} {}", self.tcp_state),
-        }
+        let (state, epoch, segs_in, segs_out, bytes_in, bytes_out) =
+            self.snapshot();
+        f.debug_struct("TcpFlowEntryState")
+            .field("tcp_state", &state)
+            .field("epoch", &epoch)
+            .field("segs_in", &segs_in)
+            .field("segs_out", &segs_out)
+            .field("bytes_in", &bytes_in)
+            .field("bytes_out", &bytes_out)
+            .finish()
     }
 }
 
 impl Display for TcpFlowEntryState {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        let inner = self.inner.lock();
-        Display::fmt(&*inner, f)
+        let guest = self.guest.mutex.lock();
+        let remote = self.remote.mutex.lock();
+        let state = TcpFlowState::from_stored(
+            self.tcp_state(),
+            guest.guest_seq,
+            guest.guest_ack,
+            remote.remote_seq,
+            remote.remote_ack,
+        );
+        match remote.inbound_ufid {
+            None => write!(f, "None {state}"),
+            Some(ufid) => write!(f, "{ufid} {state}"),
+        }
     }
 }
 
@@ -3454,27 +3771,38 @@ impl Dump for TcpFlowEntryState {
     type DumpVal = TcpFlowEntryDump;
 
     fn dump(&self, hits: u64) -> Self::DumpVal {
-        let inner = self.inner.lock();
+        let (state, _, segs_in, segs_out, bytes_in, bytes_out) =
+            self.snapshot();
+        let ufid = self.inbound_ufid();
         TcpFlowEntryDump {
             hits,
-            inbound_ufid: inner.inbound_ufid,
-            tcp_state: TcpFlowStateDump::from(inner.tcp_state),
-            segs_in: inner.segs_in,
-            segs_out: inner.segs_out,
-            bytes_in: inner.bytes_in,
-            bytes_out: inner.bytes_out,
+            inbound_ufid: ufid,
+            tcp_state: TcpFlowStateDump::from(state),
+            segs_in,
+            segs_out,
+            bytes_in,
+            bytes_out,
         }
     }
 }
 
 impl FlowState for TcpFlowEntryState {
+    fn discard_speculative_snapshots(&self) {
+        // Hold both locks across the bump. An Established fast path
+        // holds one of them around its epoch check, so it cannot write
+        // between the bump and the `Dead` store in `mark_dead`.
+        let _guest = self.guest.mutex.lock();
+        let _remote = self.remote.mutex.lock();
+        self.shared.epoch.fetch_add(1, Ordering::Release);
+    }
+
     fn parents(&self) -> impl Iterator<Item = Arc<dyn FlowEntryInfo>> {
-        let inner = self.inner.lock();
-        inner
-            .inbound_parents
-            .clone()
-            .into_iter()
-            .chain(inner.outbound_parents.clone())
+        let (outbound, inbound) = {
+            let guest = self.guest.mutex.lock();
+            let remote = self.remote.mutex.lock();
+            (guest.outbound_parents.clone(), remote.inbound_parents.clone())
+        };
+        inbound.into_iter().chain(outbound)
     }
 }
 
@@ -3774,5 +4102,680 @@ mod tests {
             };
             assert_eq!(policy.eviction_priority(&fe, t_curr), expt);
         }
+    }
+
+    use std::sync::Mutex as StdMutex;
+    use std::thread;
+    use std::time::Instant;
+
+    use crate::engine::tcp_state::TcpEmittedProbe;
+    use crate::engine::tcp_state::take_tcp_emitted_probes;
+
+    static TCP_TEST_GATE: StdMutex<()> = StdMutex::new(());
+
+    fn reset_tcp_path_stats() {
+        TCP_PATH_STATS.fast_commits.store(0, Ordering::Relaxed);
+        TCP_PATH_STATS.fast_rejects.store(0, Ordering::Relaxed);
+        TCP_PATH_STATS.slow_commits.store(0, Ordering::Relaxed);
+        *TCP_ADMISSION_HOOK.lock().unwrap_or_else(|err| err.into_inner()) =
+            None;
+        let _ = take_tcp_emitted_probes();
+    }
+
+    fn tcp_hdr(flags: TcpFlags, seq: u32, ack: u32) -> ingot::tcp::Tcp {
+        ingot::tcp::Tcp {
+            flags,
+            sequence: seq,
+            acknowledgement: ack,
+            ..Default::default()
+        }
+    }
+
+    fn install_established() -> (InnerFlowId, Arc<FlowEntry<TcpFlowEntryState>>)
+    {
+        let flowid = InnerFlowId {
+            proto: ingot::ip::IpProtocol::TCP.0,
+            addrs: AddrPair::V4 {
+                src: "10.0.0.1".parse().unwrap(),
+                dst: "10.0.0.2".parse().unwrap(),
+            },
+            proto_info: PortInfo { src_port: 40000, dst_port: 80 }.into(),
+        };
+        let mut state = TcpFlowState::new();
+        let syn = tcp_hdr(TcpFlags::SYN, 1, 0);
+        state.process::<&[u8]>(c"port", Direction::Out, &flowid, &syn).unwrap();
+        let synack = tcp_hdr(TcpFlags::SYN | TcpFlags::ACK, 50, 2);
+        state
+            .process::<&[u8]>(c"port", Direction::In, &flowid, &synack)
+            .unwrap();
+        assert_eq!(state.tcp_state(), TcpState::Established);
+        let stored = TcpFlowEntryState::new_outbound(state, 40);
+        let mut table = FlowTable::new(
+            Arc::from(
+                C8String::from_string("port").unwrap().into_boxed_c8_str(),
+            ),
+            "tcp",
+            8.try_into().unwrap(),
+            Some(Arc::<TcpExpiry>::default()),
+        );
+        let entry = table.add(flowid, stored).unwrap();
+        let _ = take_tcp_emitted_probes();
+        (flowid, entry)
+    }
+
+    fn apply_hdr(
+        entry: &FlowEntry<TcpFlowEntryState>,
+        dir: Direction,
+        flags: TcpFlags,
+        seq: u32,
+        ack: u32,
+        len: u64,
+    ) -> result::Result<TcpState, TcpNewFlowNeeded> {
+        let hdr = tcp_hdr(flags, seq, ack);
+        entry.state().commit_tcp_segment::<&[u8], _>(
+            entry,
+            c"port",
+            &hdr,
+            dir,
+            entry.id(),
+            len,
+            |_| {},
+        )
+    }
+
+    fn flow_view(
+        entry: &FlowEntry<TcpFlowEntryState>,
+    ) -> (TcpFlowState, u64, u64, u64, u64, u64) {
+        entry.state().snapshot()
+    }
+
+    #[test]
+    fn directional_records_do_not_share_a_cache_line() {
+        let state = TcpFlowEntryState::new_outbound(TcpFlowState::new(), 0);
+        let guest = &state.guest as *const _ as usize;
+        let remote = &state.remote as *const _ as usize;
+        let shared = &state.shared as *const _ as usize;
+        assert!(
+            guest.abs_diff(remote) >= 128,
+            "guest {guest:#x} remote {remote:#x}"
+        );
+        assert!(remote.abs_diff(shared) >= 128);
+        assert!(guest.abs_diff(shared) >= 128);
+    }
+
+    #[test]
+    fn directional_commit_matches_direct_process() {
+        let _gate = TCP_TEST_GATE.lock().unwrap_or_else(|err| err.into_inner());
+        reset_tcp_path_stats();
+        let (id, entry) = install_established();
+        let mut reference = flow_view(&entry).0;
+        let steps = [
+            (Direction::Out, TcpFlags::ACK, 2u32, 51u32, 20u64),
+            (Direction::In, TcpFlags::ACK | TcpFlags::PSH, 51, 10, 100),
+            (Direction::Out, TcpFlags::FIN | TcpFlags::ACK, 10, 60, 20),
+        ];
+        for (dir, flags, seq, ack, len) in steps {
+            let hdr = tcp_hdr(flags, seq, ack);
+            reference.process::<&[u8]>(c"port", dir, &id, &hdr).unwrap();
+            apply_hdr(&entry, dir, flags, seq, ack, len).unwrap();
+        }
+        let (got, epoch, segs_in, segs_out, bytes_in, bytes_out) =
+            flow_view(&entry);
+        assert_eq!(got, reference);
+        // The two ACKs stay on the fast path. Only the FIN bumps the epoch.
+        assert_eq!(epoch, 1);
+        assert_eq!(segs_in, 1);
+        assert_eq!(segs_out, 1 + 2);
+        assert_eq!(bytes_in, 100);
+        assert_eq!(bytes_out, 40 + 40);
+        assert_eq!(TCP_PATH_STATS.fast_commits.load(Ordering::Relaxed), 2);
+        assert_eq!(TCP_PATH_STATS.fast_rejects.load(Ordering::Relaxed), 0);
+        assert_eq!(TCP_PATH_STATS.slow_commits.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn established_fast_path_leaves_the_epoch_unchanged() {
+        let _gate = TCP_TEST_GATE.lock().unwrap_or_else(|err| err.into_inner());
+        reset_tcp_path_stats();
+        let (_id, entry) = install_established();
+        let before = flow_view(&entry).1;
+        let state = apply_hdr(&entry, Direction::Out, TcpFlags::ACK, 5, 51, 20)
+            .unwrap();
+        assert_eq!(state, TcpState::Established);
+        let (after_state, epoch, _, segs_out, _, bytes_out) = flow_view(&entry);
+        assert_eq!(after_state.tcp_state(), TcpState::Established);
+        assert_eq!(epoch, before);
+        assert_eq!(TcpFlowStateDump::from(after_state).guest_seq, Some(5));
+        assert_eq!(TcpFlowStateDump::from(after_state).guest_ack, Some(51));
+        assert_eq!(segs_out, 2);
+        assert_eq!(bytes_out, 60);
+        assert!(take_tcp_emitted_probes().is_empty());
+        assert_eq!(TCP_PATH_STATS.fast_commits.load(Ordering::Relaxed), 1);
+        assert_eq!(TCP_PATH_STATS.slow_commits.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn concurrent_rx_tx_keep_both_seq_updates() {
+        let _gate = TCP_TEST_GATE.lock().unwrap_or_else(|err| err.into_inner());
+        reset_tcp_path_stats();
+        let (_id, entry) = install_established();
+        let left = Arc::clone(&entry);
+        let right = Arc::clone(&entry);
+        let out = thread::spawn(move || {
+            apply_hdr(&left, Direction::Out, TcpFlags::ACK, 100, 51, 20)
+        });
+        let inn = thread::spawn(move || {
+            apply_hdr(&right, Direction::In, TcpFlags::ACK, 51, 101, 30)
+        });
+        out.join().expect("out").unwrap();
+        inn.join().expect("in").unwrap();
+
+        let (state, epoch, segs_in, segs_out, bytes_in, bytes_out) =
+            flow_view(&entry);
+        assert_eq!(state.tcp_state(), TcpState::Established);
+        assert_eq!(epoch, 0);
+        let dumped = TcpFlowStateDump::from(state);
+        assert_eq!(dumped.guest_seq, Some(100));
+        assert_eq!(dumped.guest_ack, Some(51));
+        assert_eq!(dumped.remote_seq, Some(51));
+        assert_eq!(dumped.remote_ack, Some(101));
+        assert_eq!(segs_in, 1);
+        assert_eq!(segs_out, 2);
+        assert_eq!(bytes_in, 30);
+        assert_eq!(bytes_out, 60);
+        assert_eq!(TCP_PATH_STATS.fast_commits.load(Ordering::Relaxed), 2);
+        assert_eq!(TCP_PATH_STATS.fast_rejects.load(Ordering::Relaxed), 0);
+        assert_eq!(TCP_PATH_STATS.slow_commits.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn same_direction_updates_are_both_counted() {
+        let _gate = TCP_TEST_GATE.lock().unwrap_or_else(|err| err.into_inner());
+        reset_tcp_path_stats();
+        let (_id, entry) = install_established();
+        let left = Arc::clone(&entry);
+        let right = Arc::clone(&entry);
+        let first = thread::spawn(move || {
+            apply_hdr(&left, Direction::Out, TcpFlags::ACK, 100, 51, 20)
+        });
+        let second = thread::spawn(move || {
+            apply_hdr(&right, Direction::Out, TcpFlags::ACK, 200, 51, 20)
+        });
+        first.join().expect("first").unwrap();
+        second.join().expect("second").unwrap();
+        let (state, epoch, segs_in, segs_out, _, bytes_out) = flow_view(&entry);
+        assert_eq!(state.tcp_state(), TcpState::Established);
+        assert_eq!(epoch, 0);
+        assert_eq!(segs_in, 0);
+        assert_eq!(segs_out, 3);
+        assert_eq!(bytes_out, 80);
+        let seq = TcpFlowStateDump::from(state).guest_seq;
+        assert!(seq == Some(100) || seq == Some(200), "{seq:?}");
+    }
+
+    #[test]
+    fn fin_and_rst_race_matches_a_serial_replay() {
+        let _gate = TCP_TEST_GATE.lock().unwrap_or_else(|err| err.into_inner());
+        reset_tcp_path_stats();
+        let (id, entry) = install_established();
+        let initial = flow_view(&entry).0;
+        let left = Arc::clone(&entry);
+        let right = Arc::clone(&entry);
+        let fin = thread::spawn(move || {
+            let result = apply_hdr(
+                &left,
+                Direction::Out,
+                TcpFlags::FIN | TcpFlags::ACK,
+                100,
+                51,
+                20,
+            );
+            let probes = take_tcp_emitted_probes();
+            (result, probes)
+        });
+        let rst = thread::spawn(move || {
+            let result =
+                apply_hdr(&right, Direction::In, TcpFlags::RST, 80, 0, 20);
+            let probes = take_tcp_emitted_probes();
+            (result, probes)
+        });
+        let (fin_res, fin_probes) = fin.join().expect("fin");
+        let (rst_res, rst_probes) = rst.join().expect("rst");
+        fin_res.unwrap();
+        rst_res.unwrap();
+
+        let fin_hdr = tcp_hdr(TcpFlags::FIN | TcpFlags::ACK, 100, 51);
+        let rst_hdr = tcp_hdr(TcpFlags::RST, 80, 0);
+        let replay = |first_out: bool| {
+            let mut state = initial;
+            let apply =
+                |state: &mut TcpFlowState, dir, hdr: &ingot::tcp::Tcp| {
+                    let _ = state.process::<&[u8]>(c"port", dir, &id, hdr);
+                };
+            if first_out {
+                apply(&mut state, Direction::Out, &fin_hdr);
+                apply(&mut state, Direction::In, &rst_hdr);
+            } else {
+                apply(&mut state, Direction::In, &rst_hdr);
+                apply(&mut state, Direction::Out, &fin_hdr);
+            }
+            state
+        };
+        let got = flow_view(&entry).0;
+        assert!(
+            got == replay(true) || got == replay(false),
+            "concurrent result {got:?} matched neither serial order"
+        );
+        let (_s, _epoch, segs_in, segs_out, _, _) = flow_view(&entry);
+        assert_eq!(segs_in, 1);
+        assert_eq!(segs_out, 2);
+        let probes = fin_probes.len() + rst_probes.len();
+        assert!(probes >= 1, "state changes must still emit probes");
+        assert_eq!(TCP_PATH_STATS.fast_commits.load(Ordering::Relaxed), 0);
+        assert_eq!(TCP_PATH_STATS.slow_commits.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn mark_dead_during_admission_still_applies_the_segment() {
+        let _gate = TCP_TEST_GATE.lock().unwrap_or_else(|err| err.into_inner());
+        reset_tcp_path_stats();
+        let (_id, entry) = install_established();
+        let before = flow_view(&entry);
+        let hooked = Arc::clone(&entry);
+        *TCP_ADMISSION_HOOK.lock().unwrap_or_else(|err| err.into_inner()) =
+            Some(Arc::new(move || {
+                hooked.mark_dead();
+            }));
+        let state = apply_hdr(&entry, Direction::Out, TcpFlags::ACK, 9, 51, 20)
+            .unwrap();
+        *TCP_ADMISSION_HOOK.lock().unwrap_or_else(|err| err.into_inner()) =
+            None;
+        assert_eq!(state, TcpState::Established);
+        assert!(entry.is_killed());
+        let after = flow_view(&entry);
+        let mut replay = before.0;
+        let hdr = tcp_hdr(TcpFlags::ACK, 9, 51);
+        replay
+            .process::<&[u8]>(c"port", Direction::Out, entry.id(), &hdr)
+            .unwrap();
+        assert_eq!(after.0, replay);
+        assert_eq!(after.3, before.3 + 1);
+        assert_eq!(after.5, before.5 + 20);
+        assert_eq!(after.2, before.2);
+        assert_eq!(after.4, before.4);
+        // `mark_dead` bumps the epoch, then the slow path bumps it again.
+        assert_eq!(after.1, before.1 + 2);
+        assert!(take_tcp_emitted_probes().is_empty());
+        assert_eq!(TCP_PATH_STATS.fast_commits.load(Ordering::Relaxed), 0);
+        assert_eq!(TCP_PATH_STATS.fast_rejects.load(Ordering::Relaxed), 1);
+        assert_eq!(TCP_PATH_STATS.slow_commits.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn replacement_keeps_the_update_on_the_old_arc() {
+        let _gate = TCP_TEST_GATE.lock().unwrap_or_else(|err| err.into_inner());
+        reset_tcp_path_stats();
+        let (id, entry) = install_established();
+        let mut table = FlowTable::new(
+            Arc::from(
+                C8String::from_string("port").unwrap().into_boxed_c8_str(),
+            ),
+            "tcp",
+            8.try_into().unwrap(),
+            Some(Arc::<TcpExpiry>::default()),
+        );
+        let installed = table
+            .add(id, {
+                let (state, ..) = flow_view(&entry);
+                TcpFlowEntryState::new_outbound(state, 40)
+            })
+            .unwrap();
+        let before = flow_view(&installed);
+        let table = Arc::new(StdMutex::new(table));
+        let table_hook = Arc::clone(&table);
+        let installed_hook = Arc::clone(&installed);
+        let replacement = Arc::new(StdMutex::new(None));
+        let replacement_hook = Arc::clone(&replacement);
+        *TCP_ADMISSION_HOOK.lock().unwrap_or_else(|err| err.into_inner()) =
+            Some(Arc::new(move || {
+                let mut table = table_hook.lock().expect("table");
+                let removed = table.remove(&id).expect("installed");
+                assert!(Arc::ptr_eq(&removed, &installed_hook));
+                let fresh =
+                    TcpFlowEntryState::new_outbound(TcpFlowState::new(), 7);
+                let added = table.add(id, fresh).unwrap();
+                *replacement_hook.lock().expect("slot") = Some(added);
+            }));
+        apply_hdr(&installed, Direction::Out, TcpFlags::ACK, 70, 51, 20)
+            .unwrap();
+        *TCP_ADMISSION_HOOK.lock().unwrap_or_else(|err| err.into_inner()) =
+            None;
+
+        let after_old = flow_view(&installed);
+        let mut replay = before.0;
+        let hdr = tcp_hdr(TcpFlags::ACK, 70, 51);
+        replay.process::<&[u8]>(c"port", Direction::Out, &id, &hdr).unwrap();
+        assert_eq!(after_old.0, replay);
+        assert_eq!(after_old.3, before.3 + 1);
+        assert_eq!(after_old.5, before.5 + 20);
+        assert!(installed.is_killed());
+        assert_eq!(TCP_PATH_STATS.fast_commits.load(Ordering::Relaxed), 0);
+        assert_eq!(TCP_PATH_STATS.fast_rejects.load(Ordering::Relaxed), 1);
+        let new_entry =
+            replacement.lock().expect("slot").clone().expect("replacement");
+        let new_view = flow_view(&new_entry);
+        assert_eq!(new_view.0.tcp_state(), TcpState::Closed);
+        assert_eq!(new_view.3, 1);
+        assert_eq!(new_view.5, 7);
+        assert!(table.lock().expect("table").get(&id).is_some());
+    }
+
+    #[test]
+    fn uft_invalidation_during_update_is_not_undone() {
+        let _gate = TCP_TEST_GATE.lock().unwrap_or_else(|err| err.into_inner());
+        reset_tcp_path_stats();
+        let (_id, entry) = install_established();
+        let before = flow_view(&entry);
+        let slot: Arc<StdMutex<Option<Arc<FlowEntry<TcpFlowEntryState>>>>> =
+            Arc::new(StdMutex::new(Some(Arc::clone(&entry))));
+        let slot_hook = Arc::clone(&slot);
+        let hooked = Arc::clone(&entry);
+        *TCP_ADMISSION_HOOK.lock().unwrap_or_else(|err| err.into_inner()) =
+            Some(Arc::new(move || {
+                hooked.mark_dead();
+                let mut slot = slot_hook.lock().expect("uft");
+                if slot.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, &hooked)) {
+                    *slot = None;
+                }
+            }));
+        apply_hdr(&entry, Direction::In, TcpFlags::ACK, 60, 2, 20).unwrap();
+        *TCP_ADMISSION_HOOK.lock().unwrap_or_else(|err| err.into_inner()) =
+            None;
+        assert!(slot.lock().expect("uft").is_none());
+        let after = flow_view(&entry);
+        let mut replay = before.0;
+        let hdr = tcp_hdr(TcpFlags::ACK, 60, 2);
+        replay
+            .process::<&[u8]>(c"port", Direction::In, entry.id(), &hdr)
+            .unwrap();
+        assert_eq!(after.0, replay);
+        assert_eq!(after.2, before.2 + 1);
+        assert_eq!(after.4, before.4 + 20);
+        assert!(entry.is_killed());
+        assert!(take_tcp_emitted_probes().is_empty());
+        assert_eq!(TCP_PATH_STATS.fast_commits.load(Ordering::Relaxed), 0);
+        assert_eq!(TCP_PATH_STATS.slow_commits.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn fin_between_admission_and_lock_is_recomputed() {
+        let _gate = TCP_TEST_GATE.lock().unwrap_or_else(|err| err.into_inner());
+        reset_tcp_path_stats();
+        let (id, entry) = install_established();
+        let initial = flow_view(&entry).0;
+        let hooked = Arc::clone(&entry);
+        *TCP_ADMISSION_HOOK.lock().unwrap_or_else(|err| err.into_inner()) =
+            Some(Arc::new(move || {
+                *TCP_ADMISSION_HOOK
+                    .lock()
+                    .unwrap_or_else(|err| err.into_inner()) = None;
+                apply_hdr(
+                    &hooked,
+                    Direction::Out,
+                    TcpFlags::FIN | TcpFlags::ACK,
+                    100,
+                    51,
+                    20,
+                )
+                .unwrap();
+            }));
+        apply_hdr(&entry, Direction::In, TcpFlags::ACK, 51, 101, 30).unwrap();
+
+        let mut replay = initial;
+        let fin = tcp_hdr(TcpFlags::FIN | TcpFlags::ACK, 100, 51);
+        let ack = tcp_hdr(TcpFlags::ACK, 51, 101);
+        replay.process::<&[u8]>(c"port", Direction::Out, &id, &fin).unwrap();
+        replay.process::<&[u8]>(c"port", Direction::In, &id, &ack).unwrap();
+        let (got, epoch, segs_in, segs_out, bytes_in, bytes_out) =
+            flow_view(&entry);
+        assert_eq!(got, replay);
+        assert_eq!(got.tcp_state(), TcpState::FinWait2);
+        assert_eq!(epoch, 2);
+        assert_eq!(segs_in, 1);
+        assert_eq!(segs_out, 2);
+        assert_eq!(bytes_in, 30);
+        assert_eq!(bytes_out, 60);
+        assert_eq!(TCP_PATH_STATS.fast_commits.load(Ordering::Relaxed), 0);
+        assert_eq!(TCP_PATH_STATS.fast_rejects.load(Ordering::Relaxed), 1);
+        assert_eq!(TCP_PATH_STATS.slow_commits.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn unexpected_segment_race_preserves_one_counter_each() {
+        let _gate = TCP_TEST_GATE.lock().unwrap_or_else(|err| err.into_inner());
+        reset_tcp_path_stats();
+        let flowid = InnerFlowId {
+            proto: ingot::ip::IpProtocol::TCP.0,
+            addrs: AddrPair::V4 {
+                src: "10.1.0.1".parse().unwrap(),
+                dst: "10.1.0.2".parse().unwrap(),
+            },
+            proto_info: PortInfo { src_port: 9, dst_port: 9 }.into(),
+        };
+        let mut state = TcpFlowState::new();
+        let syn = tcp_hdr(TcpFlags::SYN, 1, 0);
+        state.process::<&[u8]>(c"port", Direction::In, &flowid, &syn).unwrap();
+        assert_eq!(state.tcp_state(), TcpState::Listen);
+        let mut table = FlowTable::new(
+            Arc::from(
+                C8String::from_string("port").unwrap().into_boxed_c8_str(),
+            ),
+            "tcp",
+            4.try_into().unwrap(),
+            Some(Arc::<TcpExpiry>::default()),
+        );
+        let entry = table
+            .add(flowid, TcpFlowEntryState::new_inbound(flowid, state, 40))
+            .unwrap();
+        let _ = take_tcp_emitted_probes();
+        let left = Arc::clone(&entry);
+        let right = Arc::clone(&entry);
+        let ack = thread::spawn(move || {
+            let result =
+                apply_hdr(&left, Direction::In, TcpFlags::ACK, 9, 1, 20);
+            (result, take_tcp_emitted_probes())
+        });
+        let syn2 = thread::spawn(move || {
+            let result =
+                apply_hdr(&right, Direction::In, TcpFlags::SYN, 3, 0, 20);
+            (result, take_tcp_emitted_probes())
+        });
+        let (ack_res, ack_probes) = ack.join().expect("ack");
+        let (syn_res, syn_probes) = syn2.join().expect("syn");
+        ack_res.unwrap();
+        syn_res.unwrap();
+        let (got, _, segs_in, _, bytes_in, _) = flow_view(&entry);
+        assert_eq!(got.tcp_state(), TcpState::Listen);
+        assert_eq!(segs_in, 1 + 2);
+        assert_eq!(bytes_in, 40 + 40);
+        let remote_seq = TcpFlowStateDump::from(got).remote_seq;
+        assert!(remote_seq == Some(9) || remote_seq == Some(3));
+        let drops = ack_probes
+            .iter()
+            .chain(syn_probes.iter())
+            .filter(|probe| matches!(probe, TcpEmittedProbe::Drop { .. }))
+            .count();
+        assert_eq!(drops, 1);
+        assert_eq!(TCP_PATH_STATS.fast_commits.load(Ordering::Relaxed), 0);
+        assert_eq!(TCP_PATH_STATS.slow_commits.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn concurrent_established_traffic_counts_each_packet_once() {
+        let _gate = TCP_TEST_GATE.lock().unwrap_or_else(|err| err.into_inner());
+        reset_tcp_path_stats();
+        let (_id, entry) = install_established();
+        let packets = 200u64;
+        let left = Arc::clone(&entry);
+        let right = Arc::clone(&entry);
+        let out = thread::spawn(move || {
+            for n in 0..packets {
+                apply_hdr(
+                    &left,
+                    Direction::Out,
+                    TcpFlags::ACK,
+                    10 + n as u32,
+                    51,
+                    20,
+                )
+                .unwrap();
+            }
+        });
+        let inn = thread::spawn(move || {
+            for n in 0..packets {
+                apply_hdr(
+                    &right,
+                    Direction::In,
+                    TcpFlags::ACK,
+                    51 + n as u32,
+                    11,
+                    20,
+                )
+                .unwrap();
+            }
+        });
+        out.join().expect("out");
+        inn.join().expect("in");
+        let (state, epoch, segs_in, segs_out, bytes_in, bytes_out) =
+            flow_view(&entry);
+        assert_eq!(state.tcp_state(), TcpState::Established);
+        assert_eq!(epoch, 0);
+        assert_eq!(segs_out, 1 + packets);
+        assert_eq!(segs_in, packets);
+        assert_eq!(bytes_out, 40 + packets * 20);
+        assert_eq!(bytes_in, packets * 20);
+        assert_eq!(
+            TCP_PATH_STATS.fast_commits.load(Ordering::Relaxed),
+            packets * 2
+        );
+        assert_eq!(TCP_PATH_STATS.slow_commits.load(Ordering::Relaxed), 0);
+    }
+
+    /// Process user+system time from `/proc/self/stat`, in milliseconds.
+    /// Linux accounts every thread of this process. `CLK_TCK` is 100.
+    fn proc_cpu_ms() -> u64 {
+        let Ok(text) = std::fs::read_to_string("/proc/self/stat") else {
+            return 0;
+        };
+        let Some((_, rest)) = text.rsplit_once(") ") else {
+            return 0;
+        };
+        let mut fields = rest.split_whitespace();
+        let utime: u64 =
+            fields.nth(11).and_then(|s| s.parse().ok()).unwrap_or(0);
+        let stime: u64 =
+            fields.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+        (utime + stime) * 10
+    }
+
+    fn percentile(mut samples: Vec<u64>, pct: u64) -> u64 {
+        assert!(!samples.is_empty());
+        samples.sort_unstable();
+        let idx = (samples.len() as u64 * pct / 100).saturating_sub(1) as usize;
+        samples[idx.min(samples.len() - 1)]
+    }
+
+    #[test]
+    #[ignore = "performance measurement of the TCP update path"]
+    fn tcp_update_performance() {
+        let _gate = TCP_TEST_GATE.lock().unwrap_or_else(|err| err.into_inner());
+        let packets = if cfg!(debug_assertions) { 4_000 } else { 80_000 };
+        let per_thread = packets / 2;
+        reset_tcp_path_stats();
+        let (_id, entry) = install_established();
+        let mut samples = Vec::with_capacity(packets as usize);
+        let cpu_before = proc_cpu_ms();
+        let start = Instant::now();
+        for n in 0..packets {
+            let t0 = Instant::now();
+            apply_hdr(
+                &entry,
+                if n % 2 == 0 { Direction::Out } else { Direction::In },
+                TcpFlags::ACK,
+                20 + n as u32,
+                51,
+                64,
+            )
+            .unwrap();
+            samples.push(t0.elapsed().as_nanos() as u64);
+        }
+        let elapsed = start.elapsed();
+        let cpu_ms = proc_cpu_ms().saturating_sub(cpu_before);
+        let mean = samples.iter().sum::<u64>() / packets;
+        eprintln!(
+            "tcp-update packets={packets} elapsed_us={} pps={} mean_ns={mean} p99_ns={} cpu_ms={cpu_ms} fast={} slow={}",
+            elapsed.as_micros(),
+            packets * 1_000_000
+                / u64::try_from(elapsed.as_micros()).unwrap_or(1).max(1),
+            percentile(samples, 99),
+            TCP_PATH_STATS.fast_commits.load(Ordering::Relaxed),
+            TCP_PATH_STATS.slow_commits.load(Ordering::Relaxed),
+        );
+
+        reset_tcp_path_stats();
+        let (_id, entry) = install_established();
+        let cpu_before = proc_cpu_ms();
+        let start = Instant::now();
+        let left = Arc::clone(&entry);
+        let right = Arc::clone(&entry);
+        let out = thread::spawn(move || {
+            let mut samples = Vec::with_capacity(per_thread as usize);
+            for n in 0..per_thread {
+                let t0 = Instant::now();
+                apply_hdr(
+                    &left,
+                    Direction::Out,
+                    TcpFlags::ACK,
+                    30 + n as u32,
+                    51,
+                    64,
+                )
+                .unwrap();
+                samples.push(t0.elapsed().as_nanos() as u64);
+            }
+            samples
+        });
+        let inn = thread::spawn(move || {
+            let mut samples = Vec::with_capacity(per_thread as usize);
+            for n in 0..per_thread {
+                let t0 = Instant::now();
+                apply_hdr(
+                    &right,
+                    Direction::In,
+                    TcpFlags::ACK,
+                    80 + n as u32,
+                    40,
+                    64,
+                )
+                .unwrap();
+                samples.push(t0.elapsed().as_nanos() as u64);
+            }
+            samples
+        });
+        let mut samples = out.join().expect("out");
+        samples.extend(inn.join().expect("in"));
+        let elapsed = start.elapsed();
+        let cpu_ms = proc_cpu_ms().saturating_sub(cpu_before);
+        let mean = samples.iter().sum::<u64>() / (per_thread * 2);
+        eprintln!(
+            "tcp-update-concurrent packets={} elapsed_us={} pps={} mean_ns={mean} p99_ns={} cpu_ms={cpu_ms} fast={} slow={}",
+            per_thread * 2,
+            elapsed.as_micros(),
+            (per_thread * 2) * 1_000_000
+                / u64::try_from(elapsed.as_micros()).unwrap_or(1).max(1),
+            percentile(samples, 99),
+            TCP_PATH_STATS.fast_commits.load(Ordering::Relaxed),
+            TCP_PATH_STATS.slow_commits.load(Ordering::Relaxed),
+        );
     }
 }
