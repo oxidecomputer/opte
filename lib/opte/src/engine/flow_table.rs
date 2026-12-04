@@ -277,7 +277,7 @@ impl<S: FlowState> FlowEntryInfo for FlowEntry<S> {
         // The TCP state holds both directional locks and bumps its
         // admission epoch, so an Established fast path cannot commit a
         // decision it sampled before this call.
-        self.state.discard_speculative_snapshots();
+        self.state.retire_in_flight_decisions();
         let old_state = Liveness::from_trusted(
             self.lifetime.state.swap(Liveness::Dead.into(), Ordering::Relaxed),
         );
@@ -885,7 +885,7 @@ pub(super) trait FlowState: Dump + 'static {
     /// entry is observable as dead. The default does nothing. TCP flow
     /// state holds both directional locks and bumps the admission epoch
     /// so an Established fast path sampled earlier cannot commit.
-    fn discard_speculative_snapshots(&self) {}
+    fn retire_in_flight_decisions(&self) {}
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

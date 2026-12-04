@@ -3258,7 +3258,7 @@ struct TcpRemoteLock {
 /// FSM mirror and admission epoch.
 ///
 /// Established updates only load this line. A transition, or
-/// [`FlowState::discard_speculative_snapshots`], stores it while both
+/// [`FlowState::retire_in_flight_decisions`], stores it while both
 /// directional locks are held.
 #[repr(C, align(128))]
 struct TcpSharedLine {
@@ -3787,10 +3787,19 @@ impl Dump for TcpFlowEntryState {
 }
 
 impl FlowState for TcpFlowEntryState {
-    fn discard_speculative_snapshots(&self) {
-        // Hold both locks across the bump. An Established fast path
-        // holds one of them around its epoch check, so it cannot write
-        // between the bump and the `Dead` store in `mark_dead`.
+    fn retire_in_flight_decisions(&self) {
+        // The epoch bump is the linearization point for decisions
+        // sampled earlier. It is not the `Dead` store. `mark_dead`
+        // publishes `Dead` only after these locks are released.
+        //
+        // A fast path that already holds one directional lock cannot
+        // pass its recheck until this bump is visible, because the bump
+        // needs both locks. A fast path that sampled the old epoch
+        // fails that recheck and is recomputed under both locks.
+        // An Established ACK admitted while the entry is live may
+        // overlap the subsequent `Dead` store. Its update is retained.
+        // The original implementation also allowed such overlap because
+        // it did not hold the TCP mutex across `mark_dead`.
         let _guest = self.guest.mutex.lock();
         let _remote = self.remote.mutex.lock();
         self.shared.epoch.fetch_add(1, Ordering::Release);
@@ -4104,9 +4113,9 @@ mod tests {
         }
     }
 
+    use std::sync::Barrier;
     use std::sync::Mutex as StdMutex;
     use std::thread;
-    use std::time::Instant;
 
     use crate::engine::tcp_state::TcpEmittedProbe;
     use crate::engine::tcp_state::take_tcp_emitted_probes;
@@ -4661,121 +4670,726 @@ mod tests {
         assert_eq!(TCP_PATH_STATS.slow_commits.load(Ordering::Relaxed), 0);
     }
 
-    /// Process user+system time from `/proc/self/stat`, in milliseconds.
-    /// Linux accounts every thread of this process. `CLK_TCK` is 100.
-    fn proc_cpu_ms() -> u64 {
-        let Ok(text) = std::fs::read_to_string("/proc/self/stat") else {
-            return 0;
-        };
-        let Some((_, rest)) = text.rsplit_once(") ") else {
-            return 0;
-        };
-        let mut fields = rest.split_whitespace();
-        let utime: u64 =
-            fields.nth(11).and_then(|s| s.parse().ok()).unwrap_or(0);
-        let stime: u64 =
-            fields.next().and_then(|s| s.parse().ok()).unwrap_or(0);
-        (utime + stime) * 10
+    fn race_two<T, U>(
+        entry: &Arc<FlowEntry<TcpFlowEntryState>>,
+        left: impl FnOnce(&Arc<FlowEntry<TcpFlowEntryState>>) -> T + Send + 'static,
+        right: impl FnOnce(&Arc<FlowEntry<TcpFlowEntryState>>) -> U + Send + 'static,
+    ) -> (T, U)
+    where
+        T: Send + 'static,
+        U: Send + 'static,
+    {
+        let barrier = Arc::new(Barrier::new(2));
+        let left_entry = Arc::clone(entry);
+        let right_entry = Arc::clone(entry);
+        let left_barrier = Arc::clone(&barrier);
+        let right_barrier = Arc::clone(&barrier);
+        let left_thread = thread::spawn(move || {
+            left_barrier.wait();
+            left(&left_entry)
+        });
+        let right_thread = thread::spawn(move || {
+            right_barrier.wait();
+            right(&right_entry)
+        });
+        (
+            left_thread.join().expect("left racer"),
+            right_thread.join().expect("right racer"),
+        )
     }
 
-    fn percentile(mut samples: Vec<u64>, pct: u64) -> u64 {
-        assert!(!samples.is_empty());
-        samples.sort_unstable();
-        let idx = (samples.len() as u64 * pct / 100).saturating_sub(1) as usize;
-        samples[idx.min(samples.len() - 1)]
+    fn replay_pair(
+        initial: TcpFlowState,
+        id: &InnerFlowId,
+        first: (Direction, &ingot::tcp::Tcp),
+        second: (Direction, &ingot::tcp::Tcp),
+    ) -> TcpFlowState {
+        let mut state = initial;
+        let _ = state.process::<&[u8]>(c"port", first.0, id, first.1);
+        let _ = state.process::<&[u8]>(c"port", second.0, id, second.1);
+        state
+    }
+
+    fn assert_matches_a_serial_pair(
+        got: TcpFlowState,
+        initial: TcpFlowState,
+        id: &InnerFlowId,
+        out_pkt: (Direction, &ingot::tcp::Tcp),
+        in_pkt: (Direction, &ingot::tcp::Tcp),
+    ) -> bool {
+        let out_first = replay_pair(initial, id, out_pkt, in_pkt);
+        let in_first = replay_pair(initial, id, in_pkt, out_pkt);
+        assert!(
+            got == out_first || got == in_first,
+            "concurrent result {got:?} matched neither serial order\n\
+             out-then-in {out_first:?}\n\
+             in-then-out {in_first:?}"
+        );
+        got == out_first
     }
 
     #[test]
-    #[ignore = "performance measurement of the TCP update path"]
-    fn tcp_update_performance() {
+    fn rx_fin_races_tx_ack_matches_a_serial_replay() {
         let _gate = TCP_TEST_GATE.lock().unwrap_or_else(|err| err.into_inner());
-        let packets = if cfg!(debug_assertions) { 4_000 } else { 80_000 };
-        let per_thread = packets / 2;
         reset_tcp_path_stats();
-        let (_id, entry) = install_established();
-        let mut samples = Vec::with_capacity(packets as usize);
-        let cpu_before = proc_cpu_ms();
-        let start = Instant::now();
-        for n in 0..packets {
-            let t0 = Instant::now();
-            apply_hdr(
-                &entry,
-                if n % 2 == 0 { Direction::Out } else { Direction::In },
-                TcpFlags::ACK,
-                20 + n as u32,
-                51,
-                64,
-            )
-            .unwrap();
-            samples.push(t0.elapsed().as_nanos() as u64);
-        }
-        let elapsed = start.elapsed();
-        let cpu_ms = proc_cpu_ms().saturating_sub(cpu_before);
-        let mean = samples.iter().sum::<u64>() / packets;
-        eprintln!(
-            "tcp-update packets={packets} elapsed_us={} pps={} mean_ns={mean} p99_ns={} cpu_ms={cpu_ms} fast={} slow={}",
-            elapsed.as_micros(),
-            packets * 1_000_000
-                / u64::try_from(elapsed.as_micros()).unwrap_or(1).max(1),
-            percentile(samples, 99),
-            TCP_PATH_STATS.fast_commits.load(Ordering::Relaxed),
-            TCP_PATH_STATS.slow_commits.load(Ordering::Relaxed),
-        );
-
-        reset_tcp_path_stats();
-        let (_id, entry) = install_established();
-        let cpu_before = proc_cpu_ms();
-        let start = Instant::now();
-        let left = Arc::clone(&entry);
-        let right = Arc::clone(&entry);
-        let out = thread::spawn(move || {
-            let mut samples = Vec::with_capacity(per_thread as usize);
-            for n in 0..per_thread {
-                let t0 = Instant::now();
+        let (id, entry) = install_established();
+        let initial = flow_view(&entry).0;
+        race_two(
+            &entry,
+            |entry| {
                 apply_hdr(
-                    &left,
-                    Direction::Out,
-                    TcpFlags::ACK,
-                    30 + n as u32,
-                    51,
-                    64,
-                )
-                .unwrap();
-                samples.push(t0.elapsed().as_nanos() as u64);
-            }
-            samples
-        });
-        let inn = thread::spawn(move || {
-            let mut samples = Vec::with_capacity(per_thread as usize);
-            for n in 0..per_thread {
-                let t0 = Instant::now();
-                apply_hdr(
-                    &right,
+                    entry,
                     Direction::In,
-                    TcpFlags::ACK,
-                    80 + n as u32,
-                    40,
-                    64,
+                    TcpFlags::FIN | TcpFlags::ACK,
+                    51,
+                    2,
+                    20,
                 )
-                .unwrap();
-                samples.push(t0.elapsed().as_nanos() as u64);
-            }
-            samples
-        });
-        let mut samples = out.join().expect("out");
-        samples.extend(inn.join().expect("in"));
-        let elapsed = start.elapsed();
-        let cpu_ms = proc_cpu_ms().saturating_sub(cpu_before);
-        let mean = samples.iter().sum::<u64>() / (per_thread * 2);
-        eprintln!(
-            "tcp-update-concurrent packets={} elapsed_us={} pps={} mean_ns={mean} p99_ns={} cpu_ms={cpu_ms} fast={} slow={}",
-            per_thread * 2,
-            elapsed.as_micros(),
-            (per_thread * 2) * 1_000_000
-                / u64::try_from(elapsed.as_micros()).unwrap_or(1).max(1),
-            percentile(samples, 99),
-            TCP_PATH_STATS.fast_commits.load(Ordering::Relaxed),
-            TCP_PATH_STATS.slow_commits.load(Ordering::Relaxed),
+                .unwrap()
+            },
+            |entry| {
+                apply_hdr(entry, Direction::Out, TcpFlags::ACK, 10, 51, 24)
+                    .unwrap()
+            },
         );
+        let fin = tcp_hdr(TcpFlags::FIN | TcpFlags::ACK, 51, 2);
+        let ack = tcp_hdr(TcpFlags::ACK, 10, 51);
+        let (got, epoch, segs_in, segs_out, bytes_in, bytes_out) =
+            flow_view(&entry);
+        let _out_first = assert_matches_a_serial_pair(
+            got,
+            initial,
+            &id,
+            (Direction::Out, &ack),
+            (Direction::In, &fin),
+        );
+        // The two serial orders write different directions, so the
+        // final record is the same CloseWait state. The epoch is 1
+        // when the ACK finishes on the fast path before the FIN, and
+        // 2 when the FIN wins and the ACK is recomputed.
+        assert_eq!(got.tcp_state(), TcpState::CloseWait);
+        assert!(epoch == 1 || epoch == 2, "epoch {epoch}");
+        assert_eq!(segs_in, 1);
+        assert_eq!(segs_out, 2);
+        assert_eq!(bytes_in, 20);
+        assert_eq!(bytes_out, 40 + 24);
+        assert_eq!(entry.state().inbound_ufid(), Some(id));
+        assert!(!entry.is_killed());
+        assert_eq!(
+            TCP_PATH_STATS.fast_commits.load(Ordering::Relaxed)
+                + TCP_PATH_STATS.slow_commits.load(Ordering::Relaxed),
+            2
+        );
+    }
+
+    #[test]
+    fn tx_fin_races_rx_ack_matches_a_serial_replay() {
+        let _gate = TCP_TEST_GATE.lock().unwrap_or_else(|err| err.into_inner());
+        reset_tcp_path_stats();
+        let (id, entry) = install_established();
+        let initial = flow_view(&entry).0;
+        race_two(
+            &entry,
+            |entry| {
+                apply_hdr(
+                    entry,
+                    Direction::Out,
+                    TcpFlags::FIN | TcpFlags::ACK,
+                    100,
+                    51,
+                    20,
+                )
+                .unwrap()
+            },
+            |entry| {
+                apply_hdr(entry, Direction::In, TcpFlags::ACK, 51, 101, 30)
+                    .unwrap()
+            },
+        );
+        let fin = tcp_hdr(TcpFlags::FIN | TcpFlags::ACK, 100, 51);
+        let ack = tcp_hdr(TcpFlags::ACK, 51, 101);
+        let (got, epoch, segs_in, segs_out, bytes_in, bytes_out) =
+            flow_view(&entry);
+        let out_first = assert_matches_a_serial_pair(
+            got,
+            initial,
+            &id,
+            (Direction::Out, &fin),
+            (Direction::In, &ack),
+        );
+        if out_first {
+            // FIN first reaches FinWait1. The following ACK covers
+            // guest_seq + 1, so the serial result is FinWait2 and
+            // both segments take the slow path.
+            assert_eq!(got.tcp_state(), TcpState::FinWait2);
+            assert_eq!(epoch, 2);
+        } else {
+            // ACK first stays on the fast path. The later FIN moves
+            // Established to FinWait1 and is the only epoch bump.
+            assert_eq!(got.tcp_state(), TcpState::FinWait1);
+            assert_eq!(epoch, 1);
+        }
+        assert_eq!(segs_in, 1);
+        assert_eq!(segs_out, 2);
+        assert_eq!(bytes_in, 30);
+        assert_eq!(bytes_out, 60);
+        assert_eq!(entry.state().inbound_ufid(), Some(id));
+        assert!(!entry.is_killed());
+    }
+
+    #[test]
+    fn fin_races_fin_matches_a_serial_replay() {
+        let _gate = TCP_TEST_GATE.lock().unwrap_or_else(|err| err.into_inner());
+        reset_tcp_path_stats();
+        let (id, entry) = install_established();
+        let initial = flow_view(&entry).0;
+        race_two(
+            &entry,
+            |entry| {
+                apply_hdr(
+                    entry,
+                    Direction::Out,
+                    TcpFlags::FIN | TcpFlags::ACK,
+                    100,
+                    51,
+                    20,
+                )
+                .unwrap()
+            },
+            |entry| {
+                apply_hdr(
+                    entry,
+                    Direction::In,
+                    TcpFlags::FIN | TcpFlags::ACK,
+                    51,
+                    2,
+                    20,
+                )
+                .unwrap()
+            },
+        );
+        let out_fin = tcp_hdr(TcpFlags::FIN | TcpFlags::ACK, 100, 51);
+        let in_fin = tcp_hdr(TcpFlags::FIN | TcpFlags::ACK, 51, 2);
+        let (got, epoch, segs_in, segs_out, bytes_in, bytes_out) =
+            flow_view(&entry);
+        let out_first = assert_matches_a_serial_pair(
+            got,
+            initial,
+            &id,
+            (Direction::Out, &out_fin),
+            (Direction::In, &in_fin),
+        );
+        if out_first {
+            assert_eq!(got.tcp_state(), TcpState::TimeWait);
+        } else {
+            assert_eq!(got.tcp_state(), TcpState::LastAck);
+        }
+        assert_eq!(epoch, 2);
+        assert_eq!(segs_in, 1);
+        assert_eq!(segs_out, 2);
+        assert_eq!(bytes_in, 20);
+        assert_eq!(bytes_out, 60);
+        assert!(!entry.is_killed());
+        assert_eq!(TCP_PATH_STATS.fast_commits.load(Ordering::Relaxed), 0);
+        assert_eq!(TCP_PATH_STATS.slow_commits.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn rst_races_established_ack_matches_a_serial_replay() {
+        let _gate = TCP_TEST_GATE.lock().unwrap_or_else(|err| err.into_inner());
+        reset_tcp_path_stats();
+        let (id, entry) = install_established();
+        let initial = flow_view(&entry).0;
+        race_two(
+            &entry,
+            |entry| {
+                apply_hdr(entry, Direction::Out, TcpFlags::ACK, 100, 51, 20)
+                    .unwrap()
+            },
+            |entry| {
+                apply_hdr(entry, Direction::In, TcpFlags::RST, 80, 0, 20)
+                    .unwrap()
+            },
+        );
+        let ack = tcp_hdr(TcpFlags::ACK, 100, 51);
+        let rst = tcp_hdr(TcpFlags::RST, 80, 0);
+        let (got, epoch, segs_in, segs_out, bytes_in, bytes_out) =
+            flow_view(&entry);
+        let ack_first = assert_matches_a_serial_pair(
+            got,
+            initial,
+            &id,
+            (Direction::Out, &ack),
+            (Direction::In, &rst),
+        );
+        assert!(entry.is_killed());
+        assert_eq!(entry.state().inbound_ufid(), Some(id));
+        assert_eq!(segs_in, 1);
+        assert_eq!(segs_out, 2);
+        assert_eq!(bytes_in, 20);
+        assert_eq!(bytes_out, 60);
+        if ack_first {
+            assert_eq!(got.tcp_state(), TcpState::Closed);
+            assert_eq!(epoch, 2);
+        } else {
+            assert_eq!(got.tcp_state(), TcpState::Established);
+            assert_eq!(epoch, 3);
+        }
+    }
+
+    #[test]
+    fn mark_dead_races_established_ack_matches_a_serial_order() {
+        let _gate = TCP_TEST_GATE.lock().unwrap_or_else(|err| err.into_inner());
+        reset_tcp_path_stats();
+        let (id, entry) = install_established();
+        let before = flow_view(&entry);
+        race_two(
+            &entry,
+            |entry| {
+                apply_hdr(entry, Direction::Out, TcpFlags::ACK, 9, 51, 20)
+                    .unwrap()
+            },
+            |entry| entry.mark_dead(),
+        );
+        let mut replay = before.0;
+        let hdr = tcp_hdr(TcpFlags::ACK, 9, 51);
+        replay.process::<&[u8]>(c"port", Direction::Out, &id, &hdr).unwrap();
+        let after = flow_view(&entry);
+        assert_eq!(after.0, replay);
+        assert!(entry.is_killed());
+        assert_eq!(after.3, before.3 + 1);
+        assert_eq!(after.5, before.5 + 20);
+        assert_eq!(after.2, before.2);
+        assert_eq!(after.4, before.4);
+        assert!(entry.state().inbound_ufid().is_none());
+        // Fast path won: only `mark_dead` bumps the epoch. `mark_dead`
+        // won the admission race: it bumps once and the slow path
+        // bumps again.
+        assert!(after.1 == before.1 + 1 || after.1 == before.1 + 2);
+        if after.1 == before.1 + 1 {
+            assert_eq!(TCP_PATH_STATS.fast_commits.load(Ordering::Relaxed), 1);
+            assert_eq!(TCP_PATH_STATS.slow_commits.load(Ordering::Relaxed), 0);
+        } else {
+            // `mark_dead` published before the ACK was admitted. The
+            // ACK may have been rejected at the pre-lock liveness
+            // check, which does not count as a fast-path reject, or
+            // rejected by the epoch recheck. Either way it is applied
+            // once on the slow path.
+            assert_eq!(TCP_PATH_STATS.fast_commits.load(Ordering::Relaxed), 0);
+            assert_eq!(TCP_PATH_STATS.slow_commits.load(Ordering::Relaxed), 1);
+            assert!(TCP_PATH_STATS.fast_rejects.load(Ordering::Relaxed) <= 1);
+        }
+    }
+
+    #[test]
+    fn completed_fast_path_survives_mark_dead() {
+        let _gate = TCP_TEST_GATE.lock().unwrap_or_else(|err| err.into_inner());
+        reset_tcp_path_stats();
+        let (_id, entry) = install_established();
+        apply_hdr(&entry, Direction::In, TcpFlags::ACK, 70, 2, 16).unwrap();
+        let admitted = flow_view(&entry);
+        assert_eq!(admitted.0.tcp_state(), TcpState::Established);
+        assert_eq!(admitted.1, 0);
+        assert_eq!(TCP_PATH_STATS.fast_commits.load(Ordering::Relaxed), 1);
+        entry.mark_dead();
+        let after = flow_view(&entry);
+        assert_eq!(after.0, admitted.0);
+        assert_eq!(after.1, admitted.1 + 1);
+        assert_eq!(after.2, admitted.2);
+        assert_eq!(after.4, admitted.4);
+        assert!(entry.is_killed());
+        assert_eq!(entry.state().inbound_ufid(), Some(*entry.id()));
+    }
+
+    #[test]
+    fn ack_after_epoch_bump_and_before_dead_is_a_prior_ack() {
+        let _gate = TCP_TEST_GATE.lock().unwrap_or_else(|err| err.into_inner());
+        reset_tcp_path_stats();
+        let (_id, entry) = install_established();
+        let before = flow_view(&entry);
+        entry.state().retire_in_flight_decisions();
+        let bumped = flow_view(&entry);
+        assert_eq!(bumped.1, before.1 + 1);
+        assert!(!entry.is_killed());
+        assert_eq!(bumped.0.tcp_state(), TcpState::Established);
+
+        let state =
+            apply_hdr(&entry, Direction::Out, TcpFlags::ACK, 11, 51, 20)
+                .unwrap();
+        assert_eq!(state, TcpState::Established);
+        let admitted = flow_view(&entry);
+        assert!(!entry.is_killed());
+        assert_eq!(admitted.1, bumped.1);
+        assert_eq!(admitted.3, before.3 + 1);
+        assert_eq!(admitted.5, before.5 + 20);
+        assert_eq!(TcpFlowStateDump::from(admitted.0).guest_seq, Some(11));
+        assert_eq!(TCP_PATH_STATS.fast_commits.load(Ordering::Relaxed), 1);
+        assert_eq!(TCP_PATH_STATS.slow_commits.load(Ordering::Relaxed), 0);
+
+        entry.mark_dead();
+        let after = flow_view(&entry);
+        assert!(entry.is_killed());
+        assert_eq!(after.0, admitted.0);
+        assert_eq!(after.3, admitted.3);
+        assert_eq!(after.5, admitted.5);
+        assert_eq!(after.1, admitted.1 + 1);
+    }
+
+    #[test]
+    fn concurrent_parent_updates_keep_each_direction() {
+        let _gate = TCP_TEST_GATE.lock().unwrap_or_else(|err| err.into_inner());
+        reset_tcp_path_stats();
+        let (_id, entry) = install_established();
+        let (_in_id, in_parent) = install_established();
+        let (_out_id, out_parent) = install_established();
+        let in_dyn: Arc<dyn FlowEntryInfo> = Arc::clone(&in_parent) as _;
+        let out_dyn: Arc<dyn FlowEntryInfo> = Arc::clone(&out_parent) as _;
+        let in_addr = Arc::as_ptr(&in_dyn) as *const () as usize;
+        let out_addr = Arc::as_ptr(&out_dyn) as *const () as usize;
+        race_two(
+            &entry,
+            {
+                let parent = Arc::clone(&in_dyn);
+                move |entry| {
+                    entry.state().with_parent_slot(Direction::In, |slot| {
+                        slot.push(parent);
+                    });
+                }
+            },
+            {
+                let parent = Arc::clone(&out_dyn);
+                move |entry| {
+                    entry.state().with_parent_slot(Direction::Out, |slot| {
+                        slot.push(parent);
+                    });
+                }
+            },
+        );
+        let parents: Vec<Arc<dyn FlowEntryInfo>> =
+            entry.state().parents().collect();
+        assert_eq!(parents.len(), 2);
+        let addrs: Vec<usize> = parents
+            .iter()
+            .map(|parent| Arc::as_ptr(parent) as *const () as usize)
+            .collect();
+        assert!(addrs.contains(&in_addr));
+        assert!(addrs.contains(&out_addr));
+        assert_eq!(addrs[0], in_addr, "inbound parent stays first");
+    }
+
+    #[test]
+    fn same_direction_parent_pushes_are_both_kept() {
+        let _gate = TCP_TEST_GATE.lock().unwrap_or_else(|err| err.into_inner());
+        reset_tcp_path_stats();
+        let (_id, entry) = install_established();
+        let (_a_id, parent_a) = install_established();
+        let (_b_id, parent_b) = install_established();
+        let a_dyn: Arc<dyn FlowEntryInfo> = Arc::clone(&parent_a) as _;
+        let b_dyn: Arc<dyn FlowEntryInfo> = Arc::clone(&parent_b) as _;
+        let a_addr = Arc::as_ptr(&a_dyn) as *const () as usize;
+        let b_addr = Arc::as_ptr(&b_dyn) as *const () as usize;
+        race_two(
+            &entry,
+            {
+                let parent = a_dyn;
+                move |entry| {
+                    entry.state().with_parent_slot(Direction::Out, |slot| {
+                        slot.push(parent);
+                    });
+                }
+            },
+            {
+                let parent = b_dyn;
+                move |entry| {
+                    entry.state().with_parent_slot(Direction::Out, |slot| {
+                        slot.push(parent);
+                    });
+                }
+            },
+        );
+        let addrs: Vec<usize> = entry
+            .state()
+            .parents()
+            .map(|parent| Arc::as_ptr(&parent) as *const () as usize)
+            .collect();
+        assert_eq!(addrs.len(), 2);
+        assert!(addrs.contains(&a_addr));
+        assert!(addrs.contains(&b_addr));
+    }
+
+    #[test]
+    fn established_flag_matrix_matches_direct_process() {
+        let _gate = TCP_TEST_GATE.lock().unwrap_or_else(|err| err.into_inner());
+        reset_tcp_path_stats();
+        for bits in 0u8..=255 {
+            for dir in [Direction::Out, Direction::In] {
+                let flags = TcpFlags::from_bits_truncate(bits);
+                let (id, entry) = install_established();
+                let mut reference = flow_view(&entry).0;
+                let hdr = tcp_hdr(flags, 40, 77);
+                let processed =
+                    reference.process::<&[u8]>(c"port", dir, &id, &hdr);
+                let committed = apply_hdr(&entry, dir, flags, 40, 77, 15);
+                let outcomes_match = match (&committed, &processed) {
+                    (Ok(left), Ok(right)) => left == right,
+                    (
+                        Ok(left),
+                        Err(TcpFlowStateError::UnexpectedSegment {
+                            state, ..
+                        }),
+                    ) => left == state,
+                    (
+                        Err(TcpNewFlowNeeded),
+                        Err(TcpFlowStateError::NewFlow { .. }),
+                    ) => true,
+                    _ => false,
+                };
+                assert!(
+                    outcomes_match,
+                    "dir={dir:?} flags={flags:?} commit={committed:?} \
+                     process={processed:?}"
+                );
+                let (got, epoch, segs_in, segs_out, bytes_in, bytes_out) =
+                    flow_view(&entry);
+                assert_eq!(got, reference, "dir={dir:?} flags={flags:?}");
+                match dir {
+                    Direction::In => {
+                        assert_eq!(segs_in, 1);
+                        assert_eq!(bytes_in, 15);
+                        assert_eq!(segs_out, 1);
+                        assert_eq!(bytes_out, 40);
+                        assert_eq!(entry.state().inbound_ufid(), Some(id));
+                    }
+                    Direction::Out => {
+                        assert_eq!(segs_in, 0);
+                        assert_eq!(bytes_in, 0);
+                        assert_eq!(segs_out, 2);
+                        assert_eq!(bytes_out, 55);
+                        assert!(entry.state().inbound_ufid().is_none());
+                    }
+                }
+                let terminal = matches!(
+                    processed,
+                    Ok(TcpState::Closed)
+                        | Err(TcpFlowStateError::NewFlow { .. })
+                );
+                assert_eq!(entry.is_killed(), terminal);
+                let slow = flags
+                    .intersects(TcpFlags::RST | TcpFlags::FIN | TcpFlags::SYN);
+                let expect_epoch = u64::from(slow) + u64::from(terminal);
+                assert_eq!(epoch, expect_epoch, "dir={dir:?} flags={flags:?}");
+                let _ = take_tcp_emitted_probes();
+            }
+        }
+    }
+
+    const STRESS_SEED: u64 = 0x8370_0D15;
+
+    struct StressRng(u64);
+
+    impl StressRng {
+        fn next(&mut self) -> u64 {
+            let mut x = self.0;
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            self.0 = x;
+            x
+        }
+    }
+
+    fn stress_packet(rng: &mut StressRng) -> TcpFlags {
+        match rng.next() % 16 {
+            0 => TcpFlags::RST,
+            1 => TcpFlags::FIN | TcpFlags::ACK,
+            _ => TcpFlags::ACK,
+        }
+    }
+
+    #[test]
+    fn stress_bidirectional_acks_stay_established() {
+        let _gate = TCP_TEST_GATE.lock().unwrap_or_else(|err| err.into_inner());
+        reset_tcp_path_stats();
+        let (_id, entry) = install_established();
+        const N: u32 = 2_000;
+        let barrier = Arc::new(Barrier::new(4));
+        let mut joins = Vec::new();
+        for worker in 0..4u32 {
+            let entry = Arc::clone(&entry);
+            let barrier = Arc::clone(&barrier);
+            joins.push(thread::spawn(move || {
+                let dir =
+                    if worker < 2 { Direction::Out } else { Direction::In };
+                barrier.wait();
+                for n in 0..N {
+                    apply_hdr(
+                        &entry,
+                        dir,
+                        TcpFlags::ACK,
+                        10 + worker * N + n,
+                        51,
+                        24,
+                    )
+                    .unwrap();
+                }
+            }));
+        }
+        for join in joins {
+            join.join().expect("ack worker");
+        }
+        let (state, epoch, segs_in, segs_out, bytes_in, bytes_out) =
+            flow_view(&entry);
+        assert_eq!(state.tcp_state(), TcpState::Established);
+        assert!(!entry.is_killed());
+        assert_eq!(epoch, 0);
+        assert_eq!(segs_out, 1 + 2 * u64::from(N));
+        assert_eq!(segs_in, 2 * u64::from(N));
+        assert_eq!(bytes_out, 40 + 2 * u64::from(N) * 24);
+        assert_eq!(bytes_in, 2 * u64::from(N) * 24);
+        assert_eq!(
+            TCP_PATH_STATS.fast_commits.load(Ordering::Relaxed),
+            4 * u64::from(N)
+        );
+        assert_eq!(TCP_PATH_STATS.slow_commits.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn stress_same_direction_acks_count_once() {
+        let _gate = TCP_TEST_GATE.lock().unwrap_or_else(|err| err.into_inner());
+        reset_tcp_path_stats();
+        let (_id, entry) = install_established();
+        const N: u32 = 2_000;
+        let barrier = Arc::new(Barrier::new(4));
+        let mut joins = Vec::new();
+        for worker in 0..4u32 {
+            let entry = Arc::clone(&entry);
+            let barrier = Arc::clone(&barrier);
+            joins.push(thread::spawn(move || {
+                barrier.wait();
+                for n in 0..N {
+                    apply_hdr(
+                        &entry,
+                        Direction::Out,
+                        TcpFlags::ACK,
+                        worker * N + n,
+                        51,
+                        24,
+                    )
+                    .unwrap();
+                }
+            }));
+        }
+        for join in joins {
+            join.join().expect("same-direction worker");
+        }
+        let (state, epoch, segs_in, segs_out, _, bytes_out) = flow_view(&entry);
+        assert_eq!(state.tcp_state(), TcpState::Established);
+        assert_eq!(epoch, 0);
+        assert_eq!(segs_in, 0);
+        assert_eq!(segs_out, 1 + 4 * u64::from(N));
+        assert_eq!(bytes_out, 40 + 4 * u64::from(N) * 24);
+        assert!(entry.state().inbound_ufid().is_none());
+    }
+
+    #[test]
+    fn stress_mixed_close_preserves_exact_counters() {
+        let _gate = TCP_TEST_GATE.lock().unwrap_or_else(|err| err.into_inner());
+        reset_tcp_path_stats();
+        let (id, entry) = install_established();
+        const N: u32 = 1_000;
+        const WORKERS: u32 = 4;
+        let mut saw_rst = false;
+        let mut plan = Vec::with_capacity((WORKERS * N) as usize);
+        for worker in 0..WORKERS {
+            let mut rng =
+                StressRng(STRESS_SEED ^ u64::from(worker).wrapping_mul(0x9E37));
+            for n in 0..N {
+                let flags = stress_packet(&mut rng);
+                if flags.contains(TcpFlags::RST) {
+                    saw_rst = true;
+                }
+                let dir = if worker % 2 == 0 {
+                    Direction::Out
+                } else {
+                    Direction::In
+                };
+                plan.push((dir, flags, 20 + worker * N + n));
+            }
+        }
+        assert!(saw_rst, "seed {STRESS_SEED:#x} produced no RST");
+        let barrier = Arc::new(Barrier::new(WORKERS as usize));
+        let mut joins = Vec::new();
+        for worker in 0..WORKERS {
+            let entry = Arc::clone(&entry);
+            let barrier = Arc::clone(&barrier);
+            let slice = plan[(worker as usize) * (N as usize)
+                ..((worker as usize) + 1) * (N as usize)]
+                .to_vec();
+            joins.push(thread::spawn(move || {
+                barrier.wait();
+                for (dir, flags, seq) in slice {
+                    apply_hdr(&entry, dir, flags, seq, 90, 24).unwrap();
+                }
+            }));
+        }
+        for join in joins {
+            join.join().expect("mixed worker");
+        }
+        let (_state, epoch, segs_in, segs_out, bytes_in, bytes_out) =
+            flow_view(&entry);
+        let out_n =
+            plan.iter().filter(|(dir, ..)| *dir == Direction::Out).count()
+                as u64;
+        let in_n = plan.len() as u64 - out_n;
+        assert_eq!(segs_out, 1 + out_n);
+        assert_eq!(segs_in, in_n);
+        assert_eq!(bytes_out, 40 + out_n * 24);
+        assert_eq!(bytes_in, in_n * 24);
+        assert!(entry.is_killed());
+        assert!(epoch >= 1);
+        assert_eq!(entry.state().inbound_ufid(), Some(id));
+        let _ = take_tcp_emitted_probes();
+    }
+
+    #[test]
+    fn stress_acks_stay_counted_when_mark_dead_races() {
+        let _gate = TCP_TEST_GATE.lock().unwrap_or_else(|err| err.into_inner());
+        reset_tcp_path_stats();
+        const ROUNDS: u32 = 40;
+        const N: u32 = 25;
+        for _ in 0..ROUNDS {
+            let (_id, entry) = install_established();
+            let barrier = Arc::new(Barrier::new(3));
+            let mut joins = Vec::new();
+            for dir in [Direction::Out, Direction::In] {
+                let entry = Arc::clone(&entry);
+                let barrier = Arc::clone(&barrier);
+                joins.push(thread::spawn(move || {
+                    barrier.wait();
+                    for n in 0..N {
+                        apply_hdr(&entry, dir, TcpFlags::ACK, 30 + n, 51, 8)
+                            .unwrap();
+                    }
+                }));
+            }
+            let killer = Arc::clone(&entry);
+            let barrier = Arc::clone(&barrier);
+            joins.push(thread::spawn(move || {
+                barrier.wait();
+                killer.mark_dead();
+            }));
+            for join in joins {
+                join.join().expect("teardown worker");
+            }
+            let (state, epoch, segs_in, segs_out, bytes_in, bytes_out) =
+                flow_view(&entry);
+            assert_eq!(segs_out, 1 + u64::from(N));
+            assert_eq!(segs_in, u64::from(N));
+            assert_eq!(bytes_out, 40 + u64::from(N) * 8);
+            assert_eq!(bytes_in, u64::from(N) * 8);
+            assert!(entry.is_killed());
+            assert!(epoch >= 1);
+            let _ = state;
+        }
     }
 }

@@ -210,7 +210,7 @@ pub(crate) struct TcpTransition {
     /// Flow probe emitted by [`TcpFlowState::publish`], if any.
     pub flow_probe: Option<TcpFlowProbe>,
     /// `tcp-err` payload. The port emits this after the atomic state
-    /// mirror is stored, while the flow mutex is still held.
+    /// mirror is stored, while both directional locks are still held.
     pub error_probe: Option<TcpFlowStateError>,
 }
 
@@ -582,8 +582,12 @@ impl TcpFlowState {
         }
     }
 
-    /// Compute the effect of one segment without modifying `self` or
-    /// emitting probes.
+    /// Compute the effect of one segment on a private copy.
+    ///
+    /// This does not modify `self`, emit probes, or publish shared
+    /// state. The caller applies the result with [`Self::publish`]
+    /// while it holds the locks that result requires. There is no
+    /// compare-and-swap and no in-flight speculative commit.
     ///
     /// `pkt_len` is included only in [`TcpTransition::counters`]. The
     /// FSM result does not depend on it. Sequence and acknowledgement
