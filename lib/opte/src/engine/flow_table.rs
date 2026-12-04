@@ -273,6 +273,11 @@ impl<S: FlowState> FlowEntryInfo for FlowEntry<S> {
     }
 
     fn mark_dead(&self) {
+        // Retire in-flight TCP decisions before publishing `Dead`.
+        // The TCP state holds both directional locks and bumps its
+        // admission epoch, so an Established fast path cannot commit a
+        // decision it sampled before this call.
+        self.state.retire_in_flight_decisions();
         let old_state = Liveness::from_trusted(
             self.lifetime.state.swap(Liveness::Dead.into(), Ordering::Relaxed),
         );
@@ -873,6 +878,14 @@ pub(super) trait FlowState: Dump + 'static {
     /// Return an iterator containing references to all flow entries from other
     /// tables which underpin `self`.
     fn parents(&self) -> impl Iterator<Item = Arc<dyn FlowEntryInfo>>;
+
+    /// Retire in-flight decisions on `self` before it becomes `Dead`.
+    ///
+    /// Called at the start of [`FlowEntryInfo::mark_dead`], before the
+    /// entry is observable as dead. The default does nothing. TCP flow
+    /// state holds both directional locks and bumps the admission epoch
+    /// so an Established fast path sampled earlier cannot commit.
+    fn retire_in_flight_decisions(&self) {}
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

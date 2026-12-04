@@ -85,7 +85,7 @@ impl fmt::Display for TcpFlowStateError {
 /// as a sentinel value, and that would probably be fine, but 0 is
 /// also a valid sequence number. Using `Option` means we know for
 /// sure if a seq/ack number has actually been set.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct TcpFlowState {
     tcp_state: TcpState,
     guest_seq: Option<u32>,
@@ -126,6 +126,94 @@ impl Default for TcpFlowState {
     }
 }
 
+/// Packet fields the TCP state machine reads. Building this does not
+/// touch the original packet.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct TcpSegmentInfo {
+    pub flags: IngotTcpFlags,
+    pub seq: u32,
+    pub ack: u32,
+}
+
+/// Counter increments for one segment. Applied only when the caller
+/// commits a [`TcpTransition`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct TcpCounterDelta {
+    pub segs_in: u64,
+    pub segs_out: u64,
+    pub bytes_in: u64,
+    pub bytes_out: u64,
+}
+
+impl TcpCounterDelta {
+    fn for_segment(dir: Direction, pkt_len: u64) -> Self {
+        match dir {
+            Direction::In => {
+                Self { segs_in: 1, bytes_in: pkt_len, ..Self::default() }
+            }
+            Direction::Out => {
+                Self { segs_out: 1, bytes_out: pkt_len, ..Self::default() }
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn apply(
+        self,
+        segs_in: &mut u64,
+        segs_out: &mut u64,
+        bytes_in: &mut u64,
+        bytes_out: &mut u64,
+    ) {
+        *segs_in += self.segs_in;
+        *segs_out += self.segs_out;
+        *bytes_in += self.bytes_in;
+        *bytes_out += self.bytes_out;
+    }
+}
+
+/// What a committed transition does to the flow, including seq/ack
+/// updates that historically landed before an error return.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum TcpTransitionOutcome {
+    /// The FSM accepts the segment. `state` may equal the previous state.
+    Advanced(TcpState),
+    /// The segment starts a replacement flow. Seq/ack are still updated.
+    NewFlow(TcpFlowStateError),
+    /// The segment is unexpected. Seq/ack are still updated and the
+    /// FSM state is left unchanged.
+    UnexpectedSegment(TcpFlowStateError),
+}
+
+/// A diagnostic that must be emitted only while publishing a transition.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TcpFlowProbe {
+    /// `tcp-flow-state`. `from` is the FSM state before publication.
+    StateChange { from: TcpState, to: TcpState },
+    /// `tcp-flow-drop`. Emitted after seq/ack are stored and while the
+    /// FSM field is still the pre-transition state.
+    Drop { flags: u8 },
+}
+
+/// Private result of running one segment against a snapshot.
+///
+/// Holding this value has no effect on shared flow state, probes, or
+/// flow-table entries.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct TcpTransition {
+    /// State after seq/ack updates and, on [`TcpTransitionOutcome::Advanced`],
+    /// the FSM write.
+    pub next: TcpFlowState,
+    pub counters: TcpCounterDelta,
+    pub direction: Direction,
+    pub outcome: TcpTransitionOutcome,
+    /// Flow probe emitted by [`TcpFlowState::publish`], if any.
+    pub flow_probe: Option<TcpFlowProbe>,
+    /// `tcp-err` payload. The port emits this after the atomic state
+    /// mirror is stored, while both directional locks are still held.
+    pub error_probe: Option<TcpFlowStateError>,
+}
+
 impl TcpFlowState {
     /// Transition the TCP state machine based on the inbound packet
     /// metadata and the current TCP state. If an unexpected
@@ -135,11 +223,7 @@ impl TcpFlowState {
     /// `return None` and replace them with a single `None` value at
     /// the end of the function; but the author finds it useful to be
     /// explicit for each case.
-    fn flow_in(
-        &mut self,
-        flags: IngotTcpFlags,
-        tcp_ack: u32,
-    ) -> Option<TcpState> {
+    fn flow_in(&self, flags: IngotTcpFlags, tcp_ack: u32) -> Option<TcpState> {
         use TcpState::*;
 
         if flags.contains(IngotTcpFlags::RST) {
@@ -351,7 +435,7 @@ impl TcpFlowState {
     /// `return None` and replace them with a single `None` value at
     /// the end of the function; but the author finds it useful to be
     /// explicit for each case.
-    fn flow_out(&mut self, flags: IngotTcpFlags) -> Option<TcpState> {
+    fn flow_out(&self, flags: IngotTcpFlags) -> Option<TcpState> {
         use TcpState::*;
 
         if flags.contains(IngotTcpFlags::RST) {
@@ -498,44 +582,73 @@ impl TcpFlowState {
         }
     }
 
-    pub fn process<V: ByteSlice>(
-        &mut self,
-        port: &CStr,
+    /// Compute the effect of one segment on a private copy.
+    ///
+    /// This does not modify `self`, emit probes, or publish shared
+    /// state. The caller applies the result with [`Self::publish`]
+    /// while it holds the locks that result requires. There is no
+    /// compare-and-swap and no in-flight speculative commit.
+    ///
+    /// `pkt_len` is included only in [`TcpTransition::counters`]. The
+    /// FSM result does not depend on it. Sequence and acknowledgement
+    /// numbers are updated in `transition.next` even when the outcome
+    /// is [`TcpTransitionOutcome::UnexpectedSegment`] or
+    /// [`TcpTransitionOutcome::NewFlow`].
+    pub(crate) fn speculate(
+        &self,
+        segment: &TcpSegmentInfo,
         dir: Direction,
         flow_id: &InnerFlowId,
-        tcp: &impl TcpRef<V>,
-    ) -> Result<TcpState, TcpFlowStateError> {
+        pkt_len: u64,
+    ) -> TcpTransition {
         let curr_state = self.tcp_state;
-        let flags = tcp.flags();
-        let ack = tcp.acknowledgement();
+        let flags = segment.flags;
+        let ack = segment.ack;
 
-        // Run the segment through the corresponding side of the TCP
-        // state machine. A successful transition should return
-        // `Some(new_state)` where `new_state` may be the same as the
-        // current state. A return value of `None` indicates an
-        // unexpected transition.
-        let res = match dir {
-            Direction::In => {
-                let res = self.flow_in(flags, ack);
-                self.remote_seq = Some(tcp.sequence());
-                if flags.contains(IngotTcpFlags::ACK) {
-                    self.remote_ack = Some(ack);
-                }
-                res
-            }
-
-            Direction::Out => {
-                let res = self.flow_out(flags);
-                self.guest_seq = Some(tcp.sequence());
-                if flags.contains(IngotTcpFlags::ACK) {
-                    self.guest_ack = Some(ack);
-                }
-                res
-            }
+        // `flow_in` / `flow_out` only read the FSM and stored seq/ack.
+        // A `None` result is an unexpected transition. `Some` may name
+        // the same state the flow is already in.
+        let decision = match dir {
+            Direction::In => self.flow_in(flags, ack),
+            Direction::Out => self.flow_out(flags),
         };
 
-        let new_state = match res {
-            Some(new_state) => new_state,
+        let mut next = *self;
+        match dir {
+            Direction::In => {
+                next.remote_seq = Some(segment.seq);
+                if flags.contains(IngotTcpFlags::ACK) {
+                    next.remote_ack = Some(ack);
+                }
+            }
+            Direction::Out => {
+                next.guest_seq = Some(segment.seq);
+                if flags.contains(IngotTcpFlags::ACK) {
+                    next.guest_ack = Some(ack);
+                }
+            }
+        }
+
+        let counters = TcpCounterDelta::for_segment(dir, pkt_len);
+
+        match decision {
+            Some(new_state) => {
+                let flow_probe = (new_state != curr_state).then_some(
+                    TcpFlowProbe::StateChange {
+                        from: curr_state,
+                        to: new_state,
+                    },
+                );
+                next.tcp_state = new_state;
+                TcpTransition {
+                    next,
+                    counters,
+                    direction: dir,
+                    outcome: TcpTransitionOutcome::Advanced(new_state),
+                    flow_probe,
+                    error_probe: None,
+                }
+            }
 
             // The guest/other endpoint has determined it's safe to reuse
             // a port combination for a new flow before OPTE did.
@@ -554,33 +667,104 @@ impl TcpFlowState {
             // is the most common case. If the guest is not yet ready, we expect
             // it will send its own RST in response.
             None if flags.contains(IngotTcpFlags::SYN) => {
-                return Err(TcpFlowStateError::NewFlow {
+                let error = TcpFlowStateError::NewFlow {
                     direction: dir,
                     flow_id: *flow_id,
                     state: curr_state,
                     flags: flags.bits(),
-                });
+                };
+                TcpTransition {
+                    next,
+                    counters,
+                    direction: dir,
+                    outcome: TcpTransitionOutcome::NewFlow(error),
+                    flow_probe: None,
+                    error_probe: None,
+                }
             }
 
             None => {
-                self.tcp_flow_drop_probe(port, flow_id, dir, flags.bits());
-                return Err(TcpFlowStateError::UnexpectedSegment {
+                let error = TcpFlowStateError::UnexpectedSegment {
                     direction: dir,
                     flow_id: *flow_id,
                     state: curr_state,
                     flags: flags.bits(),
-                });
+                };
+                TcpTransition {
+                    next,
+                    counters,
+                    direction: dir,
+                    outcome: TcpTransitionOutcome::UnexpectedSegment(error),
+                    flow_probe: Some(TcpFlowProbe::Drop {
+                        flags: flags.bits(),
+                    }),
+                    error_probe: Some(error),
+                }
             }
-        };
+        }
+    }
 
-        // Make sure to transition the state if it has changed and
-        // fire the SDT probe.
-        if new_state != curr_state {
-            self.tcp_flow_state_probe(port, flow_id, new_state);
-            self.tcp_state = new_state;
+    /// Store `transition` and emit its flow probe, if it has one.
+    ///
+    /// Seq/ack are stored before the probe. The FSM field is stored
+    /// after the probe, so a state-change probe still observes the
+    /// previous state. This does not emit `tcp-err`, mark the flow
+    /// dead, or touch the UFT.
+    pub(crate) fn publish(
+        &mut self,
+        port: &CStr,
+        flow_id: &InnerFlowId,
+        transition: &TcpTransition,
+    ) -> Result<TcpState, TcpFlowStateError> {
+        self.guest_seq = transition.next.guest_seq;
+        self.guest_ack = transition.next.guest_ack;
+        self.remote_seq = transition.next.remote_seq;
+        self.remote_ack = transition.next.remote_ack;
+
+        if let Some(probe) = transition.flow_probe {
+            match probe {
+                TcpFlowProbe::StateChange { to, .. } => {
+                    self.tcp_flow_state_probe(port, flow_id, to);
+                }
+                TcpFlowProbe::Drop { flags } => {
+                    self.tcp_flow_drop_probe(
+                        port,
+                        flow_id,
+                        transition.direction,
+                        flags,
+                    );
+                }
+            }
         }
 
-        Ok(new_state)
+        self.tcp_state = transition.next.tcp_state;
+
+        match transition.outcome {
+            TcpTransitionOutcome::Advanced(state) => Ok(state),
+            TcpTransitionOutcome::NewFlow(error)
+            | TcpTransitionOutcome::UnexpectedSegment(error) => Err(error),
+        }
+    }
+
+    /// Run one segment and publish it immediately.
+    ///
+    /// This is the historical entry point. Counter updates and the
+    /// `tcp-err` probe are applied by the flow-table caller, which has
+    /// the packet length and emits `tcp-err` after the state mirror.
+    pub fn process<V: ByteSlice>(
+        &mut self,
+        port: &CStr,
+        dir: Direction,
+        flow_id: &InnerFlowId,
+        tcp: &impl TcpRef<V>,
+    ) -> Result<TcpState, TcpFlowStateError> {
+        let segment = TcpSegmentInfo {
+            flags: tcp.flags(),
+            seq: tcp.sequence(),
+            ack: tcp.acknowledgement(),
+        };
+        let transition = self.speculate(&segment, dir, flow_id, 0);
+        self.publish(port, flow_id, &transition)
     }
 
     // This probe fires anytime the TCP state machine determines a
@@ -592,6 +776,9 @@ impl TcpFlowState {
         dir: Direction,
         flags: u8,
     ) {
+        #[cfg(test)]
+        tests::record_drop_probe(self.tcp_state, flags);
+
         cfg_if! {
             if #[cfg(all(not(feature = "std"), not(test)))] {
                 let state = tcp_flow_state_sdt_arg::from(self);
@@ -628,6 +815,9 @@ impl TcpFlowState {
         flow_id: &InnerFlowId,
         new_state: TcpState,
     ) {
+        #[cfg(test)]
+        tests::record_state_probe(self.tcp_state, new_state);
+
         cfg_if! {
             if #[cfg(all(not(feature = "std"), not(test)))] {
                 __dtrace_probe_tcp__flow__state(
@@ -654,6 +844,36 @@ impl TcpFlowState {
 
     pub fn tcp_state(&self) -> TcpState {
         self.tcp_state
+    }
+
+    pub(crate) fn guest_seq(&self) -> Option<u32> {
+        self.guest_seq
+    }
+
+    pub(crate) fn guest_ack(&self) -> Option<u32> {
+        self.guest_ack
+    }
+
+    pub(crate) fn remote_seq(&self) -> Option<u32> {
+        self.remote_seq
+    }
+
+    pub(crate) fn remote_ack(&self) -> Option<u32> {
+        self.remote_ack
+    }
+
+    /// Rebuild a flow snapshot from the directional records.
+    ///
+    /// The port keeps sequence numbers under separate locks. This
+    /// assembles the value `speculate` and `publish` already understand.
+    pub(crate) fn from_stored(
+        tcp_state: TcpState,
+        guest_seq: Option<u32>,
+        guest_ack: Option<u32>,
+        remote_seq: Option<u32>,
+        remote_ack: Option<u32>,
+    ) -> Self {
+        Self { tcp_state, guest_seq, guest_ack, remote_seq, remote_ack }
     }
 }
 
@@ -696,4 +916,550 @@ unsafe extern "C" {
         dir: uintptr_t,
         flags: uintptr_t,
     );
+}
+
+#[cfg(test)]
+pub(crate) use tests::Emitted as TcpEmittedProbe;
+#[cfg(test)]
+pub(crate) use tests::take_probes as take_tcp_emitted_probes;
+
+#[cfg(test)]
+mod tests {
+    use super::TcpCounterDelta;
+    use super::TcpFlowProbe;
+    use super::TcpFlowState;
+    use super::TcpFlowStateError;
+    use super::TcpSegmentInfo;
+    use super::TcpTransition;
+    use super::TcpTransitionOutcome;
+    use crate::api::PortInfo;
+    use crate::engine::packet::AddrPair;
+    use crate::engine::packet::InnerFlowId;
+    use ingot::tcp::TcpFlags as IngotTcpFlags;
+    use ingot::tcp::TcpRef;
+    use opte_api::Direction;
+    use opte_api::TcpFlowStateDump;
+    use opte_api::TcpState;
+    use std::cell::RefCell;
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) enum Emitted {
+        State { from: TcpState, to: TcpState },
+        Drop { state: TcpState, flags: u8 },
+    }
+
+    thread_local! {
+        static EMITTED: RefCell<Vec<Emitted>> =
+            const { RefCell::new(Vec::new()) };
+    }
+
+    pub(super) fn record_state_probe(from: TcpState, to: TcpState) {
+        EMITTED.with(|log| log.borrow_mut().push(Emitted::State { from, to }));
+    }
+
+    pub(super) fn record_drop_probe(state: TcpState, flags: u8) {
+        EMITTED
+            .with(|log| log.borrow_mut().push(Emitted::Drop { state, flags }));
+    }
+
+    pub(crate) fn take_probes() -> Vec<Emitted> {
+        EMITTED.with(|log| core::mem::take(&mut *log.borrow_mut()))
+    }
+
+    fn flow_id() -> InnerFlowId {
+        InnerFlowId {
+            proto: ingot::ip::IpProtocol::TCP.0,
+            addrs: AddrPair::V4 {
+                src: "10.0.0.1".parse().unwrap(),
+                dst: "10.0.0.2".parse().unwrap(),
+            },
+            proto_info: PortInfo { src_port: 40000, dst_port: 80 }.into(),
+        }
+    }
+
+    fn seg(flags: IngotTcpFlags, seq: u32, ack: u32) -> TcpSegmentInfo {
+        TcpSegmentInfo { flags, seq, ack }
+    }
+
+    fn dump(state: &TcpFlowState) -> TcpFlowStateDump {
+        TcpFlowStateDump::from(*state)
+    }
+
+    /// Speculate, prove the input is unchanged, then publish.
+    fn commit(
+        state: &mut TcpFlowState,
+        dir: Direction,
+        segment: &TcpSegmentInfo,
+        pkt_len: u64,
+    ) -> TcpTransition {
+        let before = *state;
+        let id = flow_id();
+        let transition = state.speculate(segment, dir, &id, pkt_len);
+        assert_eq!(*state, before, "speculate modified shared state");
+        let probes_after_speculate = take_probes();
+        assert!(
+            probes_after_speculate.is_empty(),
+            "speculate emitted a probe: {probes_after_speculate:?}"
+        );
+        state.publish(c"port", &id, &transition).ok();
+        transition
+    }
+
+    fn assert_published_matches(
+        state: &TcpFlowState,
+        transition: &TcpTransition,
+    ) {
+        assert_eq!(*state, transition.next);
+    }
+
+    #[test]
+    fn speculate_alone_does_not_mutate_or_probe() {
+        let mut state = TcpFlowState::new();
+        let id = flow_id();
+        let opened = seg(IngotTcpFlags::SYN, 10, 0);
+        state
+            .publish(
+                c"port",
+                &id,
+                &state.speculate(&opened, Direction::Out, &id, 40),
+            )
+            .unwrap();
+        take_probes();
+
+        let before = state;
+        // SynSent accepts an inbound SYN-ACK. An outbound ACK does not.
+        let established = seg(IngotTcpFlags::SYN | IngotTcpFlags::ACK, 50, 11);
+        let transition = state.speculate(&established, Direction::In, &id, 40);
+        assert_eq!(state, before);
+        assert!(take_probes().is_empty());
+        assert_eq!(transition.counters.segs_in, 1);
+        assert_eq!(transition.counters.bytes_in, 40);
+        assert_eq!(transition.counters.segs_out, 0);
+        assert_eq!(transition.counters.bytes_out, 0);
+        assert_eq!(dump(&transition.next).tcp_state, TcpState::Established);
+        assert_eq!(dump(&transition.next).remote_seq, Some(50));
+        assert_eq!(dump(&transition.next).remote_ack, Some(11));
+        assert_eq!(dump(&before).tcp_state, TcpState::SynSent);
+        assert_eq!(dump(&before).remote_seq, None);
+    }
+
+    #[test]
+    fn process_matches_speculate_then_publish() {
+        let id = flow_id();
+        let hdr = ingot::tcp::Tcp {
+            flags: IngotTcpFlags::SYN | IngotTcpFlags::ACK,
+            sequence: 500,
+            acknowledgement: 11,
+            ..Default::default()
+        };
+        let mut via_process = TcpFlowState::new();
+        // Reach SynSent the same way on both copies first.
+        let syn = ingot::tcp::Tcp {
+            flags: IngotTcpFlags::SYN,
+            sequence: 10,
+            ..Default::default()
+        };
+        via_process
+            .process::<&[u8]>(c"port", Direction::Out, &id, &syn)
+            .unwrap();
+        let mut via_split = via_process;
+        take_probes();
+
+        let process_res =
+            via_process.process::<&[u8]>(c"port", Direction::In, &id, &hdr);
+        let process_probes = take_probes();
+
+        let segment = TcpSegmentInfo {
+            flags: TcpRef::<&[u8]>::flags(&hdr),
+            seq: TcpRef::<&[u8]>::sequence(&hdr),
+            ack: TcpRef::<&[u8]>::acknowledgement(&hdr),
+        };
+        // `via_split` is still SynSent. Speculate must not move it.
+        let before_split = via_split;
+        let transition = via_split.speculate(&segment, Direction::In, &id, 0);
+        assert_eq!(via_split, before_split);
+        let split_res = via_split.publish(c"port", &id, &transition);
+        assert_eq!(process_res, split_res);
+        assert_eq!(via_process, via_split);
+        assert_eq!(via_split, transition.next);
+        assert_eq!(take_probes(), process_probes);
+        assert_eq!(
+            process_probes,
+            vec![Emitted::State {
+                from: TcpState::SynSent,
+                to: TcpState::Established,
+            }]
+        );
+    }
+
+    #[test]
+    fn active_open_established_traffic_and_active_close() {
+        let mut state = TcpFlowState::new();
+        let mut segs_in = 0;
+        let mut segs_out = 0;
+        let mut bytes_in = 0;
+        let mut bytes_out = 0;
+
+        let steps = [
+            (
+                Direction::Out,
+                seg(IngotTcpFlags::SYN, 1000, 0),
+                40,
+                TcpState::SynSent,
+                true,
+            ),
+            (
+                Direction::In,
+                seg(IngotTcpFlags::SYN | IngotTcpFlags::ACK, 5000, 1001),
+                40,
+                TcpState::Established,
+                true,
+            ),
+            (
+                Direction::Out,
+                seg(IngotTcpFlags::ACK, 1001, 5001),
+                20,
+                TcpState::Established,
+                false,
+            ),
+            (
+                Direction::Out,
+                seg(IngotTcpFlags::ACK | IngotTcpFlags::PSH, 1001, 5001),
+                100,
+                TcpState::Established,
+                false,
+            ),
+            (
+                Direction::In,
+                seg(IngotTcpFlags::ACK, 5001, 1101),
+                20,
+                TcpState::Established,
+                false,
+            ),
+            (
+                Direction::Out,
+                seg(IngotTcpFlags::FIN | IngotTcpFlags::ACK, 1101, 5001),
+                20,
+                TcpState::FinWait1,
+                true,
+            ),
+            (
+                Direction::In,
+                seg(IngotTcpFlags::ACK, 5001, 1102),
+                20,
+                TcpState::FinWait2,
+                true,
+            ),
+            (
+                Direction::In,
+                seg(IngotTcpFlags::FIN | IngotTcpFlags::ACK, 5001, 1102),
+                20,
+                TcpState::TimeWait,
+                true,
+            ),
+            (
+                Direction::Out,
+                seg(IngotTcpFlags::ACK, 1102, 5002),
+                20,
+                TcpState::TimeWait,
+                false,
+            ),
+            (
+                Direction::In,
+                seg(IngotTcpFlags::RST, 5002, 0),
+                20,
+                TcpState::Closed,
+                true,
+            ),
+        ];
+
+        for (dir, segment, len, expect, state_changes) in steps {
+            let before = dump(&state);
+            let transition = commit(&mut state, dir, &segment, len);
+            transition.counters.apply(
+                &mut segs_in,
+                &mut segs_out,
+                &mut bytes_in,
+                &mut bytes_out,
+            );
+            assert_published_matches(&state, &transition);
+            let after = dump(&state);
+            assert_eq!(after.tcp_state, expect);
+            let probes = take_probes();
+            if state_changes {
+                assert_eq!(
+                    probes,
+                    vec![Emitted::State { from: before.tcp_state, to: expect }]
+                );
+                assert!(matches!(
+                    transition.flow_probe,
+                    Some(TcpFlowProbe::StateChange { .. })
+                ));
+                assert!(transition.error_probe.is_none());
+            } else {
+                assert!(probes.is_empty());
+                assert!(transition.flow_probe.is_none());
+            }
+            match dir {
+                Direction::Out => {
+                    assert_eq!(after.guest_seq, Some(segment.seq));
+                    if segment.flags.contains(IngotTcpFlags::ACK) {
+                        assert_eq!(after.guest_ack, Some(segment.ack));
+                    } else {
+                        assert_eq!(after.guest_ack, before.guest_ack);
+                    }
+                    assert_eq!(after.remote_seq, before.remote_seq);
+                    assert_eq!(after.remote_ack, before.remote_ack);
+                }
+                Direction::In => {
+                    assert_eq!(after.remote_seq, Some(segment.seq));
+                    if segment.flags.contains(IngotTcpFlags::ACK) {
+                        assert_eq!(after.remote_ack, Some(segment.ack));
+                    } else {
+                        assert_eq!(after.remote_ack, before.remote_ack);
+                    }
+                    assert_eq!(after.guest_seq, before.guest_seq);
+                    assert_eq!(after.guest_ack, before.guest_ack);
+                }
+            }
+        }
+
+        assert_eq!(segs_out, 5);
+        assert_eq!(segs_in, 5);
+        // 40+20+100+20+20 out, 40+20+20+20+20 in.
+        assert_eq!(bytes_out, 200);
+        assert_eq!(bytes_in, 120);
+        assert_eq!(dump(&state).guest_seq, Some(1102));
+        assert_eq!(dump(&state).remote_seq, Some(5002));
+    }
+
+    #[test]
+    fn unexpected_segment_updates_seq_and_defers_drop_probe() {
+        let mut state = TcpFlowState::new();
+        let id = flow_id();
+        let syn = seg(IngotTcpFlags::SYN, 1, 0);
+        state
+            .publish(
+                c"port",
+                &id,
+                &state.speculate(&syn, Direction::In, &id, 40),
+            )
+            .unwrap();
+        assert_eq!(dump(&state).tcp_state, TcpState::Listen);
+        take_probes();
+
+        let before = state;
+        let ack = seg(IngotTcpFlags::ACK, 50, 2);
+        let transition = state.speculate(&ack, Direction::In, &id, 20);
+        assert_eq!(state, before);
+        assert!(take_probes().is_empty());
+
+        let next = dump(&transition.next);
+        assert_eq!(next.tcp_state, TcpState::Listen);
+        assert_eq!(next.remote_seq, Some(50));
+        assert_eq!(next.remote_ack, Some(2));
+        assert_eq!(
+            transition.counters,
+            TcpCounterDelta {
+                segs_in: 1,
+                bytes_in: 20,
+                ..TcpCounterDelta::default()
+            }
+        );
+        assert_eq!(
+            transition.flow_probe,
+            Some(TcpFlowProbe::Drop { flags: IngotTcpFlags::ACK.bits() })
+        );
+        let TcpTransitionOutcome::UnexpectedSegment(error) = transition.outcome
+        else {
+            panic!("expected unexpected-segment outcome");
+        };
+        assert_eq!(transition.error_probe, Some(error));
+        assert_eq!(
+            error,
+            TcpFlowStateError::UnexpectedSegment {
+                direction: Direction::In,
+                flow_id: id,
+                state: TcpState::Listen,
+                flags: IngotTcpFlags::ACK.bits(),
+            }
+        );
+
+        let published = state.publish(c"port", &id, &transition);
+        assert_eq!(published, Err(error));
+        assert_eq!(state, transition.next);
+        assert_eq!(
+            take_probes(),
+            vec![Emitted::Drop {
+                state: TcpState::Listen,
+                flags: IngotTcpFlags::ACK.bits(),
+            }]
+        );
+    }
+
+    #[test]
+    fn syn_on_established_is_a_new_flow_and_still_updates_seq() {
+        let mut state = TcpFlowState::new();
+        let id = flow_id();
+        // Closed + ACK is the shortcut into Established.
+        let ack = seg(IngotTcpFlags::ACK, 9, 1);
+        state
+            .publish(
+                c"port",
+                &id,
+                &state.speculate(&ack, Direction::In, &id, 20),
+            )
+            .unwrap();
+        take_probes();
+
+        let before = state;
+        let syn = seg(IngotTcpFlags::SYN, 100, 0);
+        let transition = state.speculate(&syn, Direction::In, &id, 40);
+        assert_eq!(state, before);
+        assert!(take_probes().is_empty());
+        assert!(transition.flow_probe.is_none());
+        assert!(transition.error_probe.is_none());
+        assert_eq!(dump(&transition.next).tcp_state, TcpState::Established);
+        assert_eq!(dump(&transition.next).remote_seq, Some(100));
+        assert_eq!(dump(&transition.next).remote_ack, dump(&before).remote_ack);
+        let TcpTransitionOutcome::NewFlow(error) = transition.outcome else {
+            panic!("expected new-flow outcome");
+        };
+        assert_eq!(
+            error,
+            TcpFlowStateError::NewFlow {
+                direction: Direction::In,
+                flow_id: id,
+                state: TcpState::Established,
+                flags: IngotTcpFlags::SYN.bits(),
+            }
+        );
+
+        assert_eq!(state.publish(c"port", &id, &transition), Err(error));
+        assert_eq!(state, transition.next);
+        assert!(take_probes().is_empty());
+    }
+
+    #[test]
+    fn rst_preempts_syn_and_closes() {
+        let mut state = TcpFlowState::new();
+        let id = flow_id();
+        let ack = seg(IngotTcpFlags::ACK, 1, 1);
+        state
+            .publish(
+                c"port",
+                &id,
+                &state.speculate(&ack, Direction::Out, &id, 20),
+            )
+            .unwrap();
+        take_probes();
+
+        let flags = IngotTcpFlags::RST | IngotTcpFlags::SYN;
+        let transition =
+            commit(&mut state, Direction::In, &seg(flags, 8, 0), 20);
+        assert_eq!(dump(&state).tcp_state, TcpState::Closed);
+        assert!(matches!(
+            transition.outcome,
+            TcpTransitionOutcome::Advanced(TcpState::Closed)
+        ));
+        assert_eq!(
+            take_probes(),
+            vec![Emitted::State {
+                from: TcpState::Established,
+                to: TcpState::Closed,
+            }]
+        );
+    }
+
+    #[test]
+    fn closed_shortcuts_and_same_state_rst_have_no_state_probe() {
+        let cases = [
+            (Direction::In, IngotTcpFlags::SYN, TcpState::Listen),
+            (Direction::In, IngotTcpFlags::ACK, TcpState::Established),
+            (Direction::Out, IngotTcpFlags::SYN, TcpState::SynSent),
+            (Direction::Out, IngotTcpFlags::ACK, TcpState::Established),
+        ];
+        for (dir, flags, expect) in cases {
+            let mut state = TcpFlowState::new();
+            let transition = commit(&mut state, dir, &seg(flags, 3, 1), 40);
+            assert_eq!(dump(&state).tcp_state, expect);
+            assert_eq!(
+                take_probes(),
+                vec![Emitted::State { from: TcpState::Closed, to: expect }]
+            );
+            assert!(transition.error_probe.is_none());
+        }
+
+        let mut state = TcpFlowState::new();
+        let transition = commit(
+            &mut state,
+            Direction::In,
+            &seg(IngotTcpFlags::RST, 4, 0),
+            20,
+        );
+        assert_eq!(dump(&state).tcp_state, TcpState::Closed);
+        assert_eq!(dump(&state).remote_seq, Some(4));
+        assert!(transition.flow_probe.is_none());
+        assert!(take_probes().is_empty());
+        assert_eq!(
+            transition.outcome,
+            TcpTransitionOutcome::Advanced(TcpState::Closed)
+        );
+    }
+
+    #[test]
+    fn passive_close_and_finwait_ack_coverage() {
+        let mut state = TcpFlowState::new();
+        let id = flow_id();
+        // Inbound SYN -> Listen, outbound SYN|ACK -> SynRcvd,
+        // inbound ACK -> Established, inbound FIN -> CloseWait,
+        // outbound FIN -> LastAck.
+        let setup = [
+            (Direction::In, IngotTcpFlags::SYN, 10, 0),
+            (Direction::Out, IngotTcpFlags::SYN | IngotTcpFlags::ACK, 20, 11),
+            (Direction::In, IngotTcpFlags::ACK, 11, 21),
+            (Direction::In, IngotTcpFlags::FIN | IngotTcpFlags::ACK, 11, 21),
+        ];
+        for (dir, flags, seq, ack) in setup {
+            state
+                .publish(
+                    c"port",
+                    &id,
+                    &state.speculate(&seg(flags, seq, ack), dir, &id, 20),
+                )
+                .unwrap();
+        }
+        assert_eq!(dump(&state).tcp_state, TcpState::CloseWait);
+        take_probes();
+
+        let fin = seg(IngotTcpFlags::FIN | IngotTcpFlags::ACK, 21, 12);
+        let transition = commit(&mut state, Direction::Out, &fin, 20);
+        assert_eq!(dump(&state).tcp_state, TcpState::LastAck);
+        assert_eq!(dump(&state).guest_seq, Some(21));
+        assert!(matches!(
+            transition.outcome,
+            TcpTransitionOutcome::Advanced(TcpState::LastAck)
+        ));
+        take_probes();
+
+        // ACK that does not cover guest_seq + 1 stays in LastAck.
+        let stay = seg(IngotTcpFlags::ACK, 12, 21);
+        let transition = commit(&mut state, Direction::In, &stay, 20);
+        assert_eq!(dump(&state).tcp_state, TcpState::LastAck);
+        assert!(transition.flow_probe.is_none());
+        assert!(take_probes().is_empty());
+
+        // ACK of the guest FIN moves LastAck to Closed.
+        let close = seg(IngotTcpFlags::ACK, 12, 22);
+        let transition = commit(&mut state, Direction::In, &close, 20);
+        assert_eq!(dump(&state).tcp_state, TcpState::Closed);
+        assert_eq!(
+            take_probes(),
+            vec![Emitted::State {
+                from: TcpState::LastAck,
+                to: TcpState::Closed,
+            }]
+        );
+        assert!(transition.error_probe.is_none());
+    }
 }
