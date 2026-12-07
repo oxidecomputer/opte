@@ -175,8 +175,6 @@ pub const UNDERLAY_TEST_DEVICE: &str = "xde_test_sim1";
 /// client, and reaches XDE's `xde_rx` callback.
 pub const UNDERLAY_INJECT_DEVICE: &str = "xde_test_sim0";
 
-const UNDERLAY_RX_VNIC: &str = "xde_test_vnic1";
-
 /// Service access point is bound on the raw injection stream purely to reach
 /// DLPI's `DL_IDLE` state, a precondition of `dlpi_send`. For ethernet the
 /// service access point is the ethertype. In `DLPI_RAW` it plays no role in
@@ -859,90 +857,11 @@ pub fn inject_underlay_mcast_v4(
     let outer_group = underlay_group.addr();
     let outer_group_bytes = outer_group.bytes();
 
-    let dst = FrameDst {
-        // Outer Ethernet: IPv6 multicast MAC per RFC 2464 (33:33 + low 32
-        // bits).
-        outer_eth: MacAddr::from([
-            0x33,
-            0x33,
-            outer_group_bytes[12],
-            outer_group_bytes[13],
-            outer_group_bytes[14],
-            outer_group_bytes[15],
-        ]),
-        outer_ip: outer_group,
-        // The Rx path rewrites this destination MAC to the canonical multicast
-        // MAC derived from the inner IP. The value set here is replaced before
-        // delivery to the guest.
-        inner_eth: MacAddr::from([0x01, 0x00, 0x5e, 0x00, 0x00, 0x01]),
-    };
-
-    inject_underlay_v4(dst, inner_src, inner_dst, vni, dst_port, payload)
-}
-
-/// Inject a raw Geneve-over-IPv6 frame with a unicast outer destination onto
-/// the underlay receive path.
-///
-/// The frame is addressed to `port` (its underlay IP and VNI, with the
-/// receiving VNIC's MAC on the outer header, and its guest MAC on the inner
-/// header). The remaining arguments are as for [`inject_underlay_mcast_v4`],
-/// and `inner_dst` may be multicast.
-///
-/// # Errors
-///
-/// Returns an error if the receiving VNIC's MAC cannot be read or if the
-/// frame cannot be sent.
-pub fn inject_underlay_unicast_v4(
-    port: &OptePort,
-    inner_src: Ipv4Addr,
-    inner_dst: Ipv4Addr,
-    dst_port: u16,
-    payload: &[u8],
-) -> Result<()> {
-    // xde's siphon is attached to `xde_test_vnic1`, which only receives
-    // unicast frames addressed to its own MAC.
-    let output = Command::new("dladm")
-        .args(["show-vnic", "-p", "-o", "macaddress", UNDERLAY_RX_VNIC])
-        .output()?;
-    if !output.status.success() {
-        bail!(
-            "dladm show-vnic {UNDERLAY_RX_VNIC} failed: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-    }
-    let outer_eth = std::str::from_utf8(&output.stdout)?
-        .trim()
-        .parse::<MacAddr>()
-        .map_err(|e| anyhow!("bad MAC for {UNDERLAY_RX_VNIC}: {e}"))?;
-
-    let dst = FrameDst {
-        outer_eth,
-        outer_ip: Ipv6Addr::from(port.underlay_ip()),
-        inner_eth: port.cfg.guest_mac,
-    };
-
-    inject_underlay_v4(dst, inner_src, inner_dst, port.vni(), dst_port, payload)
-}
-
-/// Outer and inner destination addresses for an injected underlay frame.
-struct FrameDst {
-    outer_eth: MacAddr,
-    outer_ip: Ipv6Addr,
-    inner_eth: MacAddr,
-}
-
-/// Build a Geneve-over-IPv6 frame around an inner IPv4 UDP datagram,
-/// addressed per `dst`, and send it on [`UNDERLAY_INJECT_DEVICE`].
-fn inject_underlay_v4(
-    dst: FrameDst,
-    inner_src: Ipv4Addr,
-    inner_dst: Ipv4Addr,
-    vni: Vni,
-    dst_port: u16,
-    payload: &[u8],
-) -> Result<()> {
+    // Inner Ethernet header. The Rx path rewrites this destination MAC to the
+    // canonical multicast MAC derived from the inner IP; the value set here
+    // is overwritten before delivery.
     let inner_eth = Ethernet {
-        destination: dst.inner_eth,
+        destination: MacAddr::from([0x01, 0x00, 0x5e, 0x00, 0x00, 0x01]),
         source: MacAddr::from([0x00, 0x16, 0x3e, 0x00, 0x00, 0x01]),
         ethertype: Ethertype::IPV4,
     };
@@ -977,14 +896,22 @@ fn inject_underlay_v4(
     };
     let outer_ip = Ipv6 {
         source: "fd00::1".parse().unwrap(),
-        destination: dst.outer_ip,
+        destination: outer_group,
         next_header: IngotIpProto::UDP,
         hop_limit: 64,
         payload_len: outer_udp.length,
         ..Default::default()
     };
+    // Outer Ethernet: IPv6 multicast MAC per RFC 2464 (33:33 + low 32 bits).
     let outer_eth = Ethernet {
-        destination: dst.outer_eth,
+        destination: MacAddr::from([
+            0x33,
+            0x33,
+            outer_group_bytes[12],
+            outer_group_bytes[13],
+            outer_group_bytes[14],
+            outer_group_bytes[15],
+        ]),
         source: MacAddr::from([0x00, 0x11, 0x22, 0x33, 0x44, 0x55]),
         ethertype: Ethertype::IPV6,
     };
@@ -1141,6 +1068,8 @@ pub struct Topology {
 /// Tests run with `test-threads=1`, so we always use the same zone names ("a", "b").
 /// We use "omicron1" brand for faster zone startup/teardown.
 pub fn two_node_topology() -> Result<Topology> {
+    // TODO: Reuse the zones and underlay links across test cases, and reset
+    // OPTE port and multicast state between cases.
     let brand = "omicron1";
     let zone_a_name = "a";
     let zone_b_name = "b";
@@ -1152,7 +1081,7 @@ pub fn two_node_topology() -> Result<Topology> {
     // sent to vopte1.
     let sim = SimnetLink::new("xde_test_sim0", "xde_test_sim1")?;
     let vn0 = Vnic::new("xde_test_vnic0", &sim.end_a)?;
-    let vn1 = Vnic::new(UNDERLAY_RX_VNIC, &sim.end_b)?;
+    let vn1 = Vnic::new("xde_test_vnic1", &sim.end_b)?;
     let ll0 = LinkLocal::new(&vn0.name, "ll")?;
     let ll1 = LinkLocal::new(&vn1.name, "ll")?;
 
@@ -1265,7 +1194,7 @@ pub fn two_node_topology_dualstack() -> Result<Topology> {
     let zone_b_name = "b";
     let sim = SimnetLink::new("xde_test_sim0", "xde_test_sim1")?;
     let vn0 = Vnic::new("xde_test_vnic0", &sim.end_a)?;
-    let vn1 = Vnic::new(UNDERLAY_RX_VNIC, &sim.end_b)?;
+    let vn1 = Vnic::new("xde_test_vnic1", &sim.end_b)?;
     let ll0 = LinkLocal::new(&vn0.name, "ll")?;
     let ll1 = LinkLocal::new(&vn1.name, "ll")?;
 
@@ -1359,7 +1288,7 @@ pub fn three_node_topology() -> Result<Topology> {
     // Create three-node topology for testing multicast fanout
     let sim = SimnetLink::new("xde_test_sim0", "xde_test_sim1")?;
     let vn0 = Vnic::new("xde_test_vnic0", &sim.end_a)?;
-    let vn1 = Vnic::new(UNDERLAY_RX_VNIC, &sim.end_b)?;
+    let vn1 = Vnic::new("xde_test_vnic1", &sim.end_b)?;
     let ll0 = LinkLocal::new(&vn0.name, "ll")?;
     let ll1 = LinkLocal::new(&vn1.name, "ll")?;
 
@@ -1477,7 +1406,7 @@ pub fn three_node_topology_dualstack() -> Result<Topology> {
 
     let sim = SimnetLink::new("xde_test_sim0", "xde_test_sim1")?;
     let vn0 = Vnic::new("xde_test_vnic0", &sim.end_a)?;
-    let vn1 = Vnic::new(UNDERLAY_RX_VNIC, &sim.end_b)?;
+    let vn1 = Vnic::new("xde_test_vnic1", &sim.end_b)?;
     let ll0 = LinkLocal::new(&vn0.name, "ll")?;
     let ll1 = LinkLocal::new(&vn1.name, "ll")?;
 

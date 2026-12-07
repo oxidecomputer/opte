@@ -69,9 +69,9 @@
 //!
 //! ## Ingress and egress
 //!
-//! The two directions rely on different state. Guest-originated (Tx) traffic
-//! reaches [`EncapAction`], which resolves the destination through M2P per
-//! flow and denies the send when no such mapping exists. Removing a mapping
+//! The two directions rely on separate state. Guest-originated (Tx)
+//! traffic reaches [`EncapAction`], which resolves the destination through M2P
+//! per flow and denies the send when no such mapping exists. Removing a mapping
 //! prevents new flows from establishing, while established ones keep
 //! encapsulating until they eventually age out.
 //!
@@ -80,10 +80,11 @@
 //! each port whose subscription accepts the source. This covers sends from
 //! guests on other sleds as well as traffic from outside the rack.
 //!
-//! The UFT is keyed on the inner flow, and a hit skips `DecapAction`. The
-//! VNI check in XDE runs before that lookup. XDE also rejects multicast
-//! inner destinations on the unicast path, as that path never checks
-//! subscriptions or source filters.
+//! A UFT entry holds the transforms `DecapAction` produced for a given
+//! flow (e.g., stripping the Geneve encapsulation), but the flow key doesn't
+//! capture the VNI. A later arriving packet on another VNI with the same inner
+//! flow could also match this entry. A hit reuses the cached transforms without
+//! re-running inbound policy, which can depend on this missing Geneve VNI.
 //!
 //! M2P reaches Rx only through the subscribe and unsubscribe ioctls, which
 //! translate the overlay group a port names into the underlay group it
@@ -684,6 +685,10 @@ impl StaticAction for DecapAction {
             }
         };
 
+        // The router rejects multicast destination CIDRs in route entries.
+        // Its priority-0 rule passes multicast through before any route
+        // can match. On Tx, `EncapAction` uses the `ff04::/16` group from
+        // M2P and encapsulates on the fleet VNI (77).
         if flow_id.dst_ip().is_multicast()
             && vni.as_u32() != DEFAULT_MULTICAST_VNI
         {

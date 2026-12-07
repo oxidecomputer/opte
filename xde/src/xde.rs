@@ -506,14 +506,12 @@ unsafe extern "C" {
         filter_mode: uintptr_t, // 0 = Include, 1 = Exclude
     );
     /// Fires when XDE drops an Rx packet before port lookup for `bad-vni`
-    /// (multicast outer destination on a VNI other than the fleet VNI) or
-    /// `unicast-outer` (multicast inner destination with a unicast outer
-    /// destination).
+    /// (multicast outer destination on a VNI other than the fleet VNI).
     pub safe fn __dtrace_probe_mcast__rx__drop(
         af: uintptr_t,        // AF_INET or AF_INET6
         inner_dst: uintptr_t, // inner destination
         vni: uintptr_t,
-        reason: uintptr_t, // C string: "bad-vni" or "unicast-outer"
+        reason: uintptr_t, // C string: "bad-vni"
     );
 }
 
@@ -3724,16 +3722,23 @@ fn xde_rx_one(
 
     let ip6_dst = meta.outer_v6.destination();
     let vni = meta.outer_encap.vni();
-    let inner_dst = match &meta.inner_l3 {
-        ValidL3::Ipv4(v4) => oxide_vpc::api::IpAddr::from(v4.destination()),
-        ValidL3::Ipv6(v6) => oxide_vpc::api::IpAddr::from(v6.destination()),
-    };
 
     if ip6_dst.is_multicast() {
+        let (inner_src, inner_dst) = match &meta.inner_l3 {
+            ValidL3::Ipv4(v4) => (
+                oxide_vpc::api::IpAddr::from(v4.source()),
+                oxide_vpc::api::IpAddr::from(v4.destination()),
+            ),
+            ValidL3::Ipv6(v6) => (
+                oxide_vpc::api::IpAddr::from(v6.source()),
+                oxide_vpc::api::IpAddr::from(v6.destination()),
+            ),
+        };
+
         // Fleet multicast is only ever sent on `DEFAULT_MULTICAST_VNI`. Before
         // any port's UFT lookup, we (also) check the VNI because the UFT is
-        // keyed on the inner flow only, with a hit bypassing `DecapAction`'s
-        // check.
+        // keyed on the inner flow only, with a hit applying the cached decap
+        // transform without re-running `DecapAction`'s VNI check.
         if vni.as_u32() != DEFAULT_MULTICAST_VNI {
             opte::engine::dbg!(
                 "mcast Rx: VNI {} is not the fleet multicast VNI",
@@ -3780,10 +3785,6 @@ fn xde_rx_one(
             &meta.outer_encap,
         )
             .packet_length();
-        let inner_src = match &meta.inner_l3 {
-            ValidL3::Ipv4(v4) => oxide_vpc::api::IpAddr::from(v4.source()),
-            ValidL3::Ipv6(v6) => oxide_vpc::api::IpAddr::from(v6.source()),
-        };
 
         // Drop the parsed packet before calling handle_mcast_rx
         drop(parsed_pkt);
@@ -3804,28 +3805,6 @@ fn xde_rx_one(
             devs,
             postbox,
         );
-        return None;
-    }
-
-    // Reject multicast inner destinations on the unicast path before port
-    // lookup. Multicast delivery goes through the subscription and source
-    // checks in `handle_mcast_rx`.
-    if inner_dst.is_multicast() {
-        opte::engine::dbg!(
-            "mcast Rx: multicast inner dst {} with unicast outer dst",
-            inner_dst
-        );
-
-        let (af, addr_ptr) = dtrace_addr(&inner_dst);
-        __dtrace_probe_mcast__rx__drop(
-            af,
-            addr_ptr,
-            vni.as_u32() as uintptr_t,
-            c"unicast-outer".as_ptr().addr(),
-        );
-
-        let xde = get_xde_state();
-        xde.stats.vals.mcast_rx_unicast_outer().incr(1);
         return None;
     }
 

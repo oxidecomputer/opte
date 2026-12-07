@@ -268,16 +268,10 @@ option serves as a Tx-only instruction telling switches which port groups to rep
 
 OPTE acts as a leaf node and does not relay multicast traffic received from the underlay.
 
-OPTE rejects IPv4 fragments and IPv6 packets with a Fragment header on Tx
-and Rx. For multicast UDP, the datagram plus its IP headers must fit within
-the path MTU. The parser check was added in
-https://github.com/oxidecomputer/opte/pull/1056[OPTE #1056].
-
 Constraints & Validation::
 
 * Received multicast traffic must use `DEFAULT_MULTICAST_VNI`. XDE drops
-  multicast received on any other VNI, and any multicast inner destination
-  arriving with a unicast outer address.
+  multicast received on any other VNI.
 * Each multicast forwarding next hop must specify VNI `77`.
 * Underlay multicast addresses must be IPv6 admin-local multicast (`ff04::/16`)
   as defined in https://www.rfc-editor.org/rfc/rfc7346.html[RFC 7346].
@@ -286,9 +280,9 @@ Firewall::
 
 XDE uses group membership and the per-member source filter to select
 receiving ports. Each copy then goes through the receiving port's VPC
-firewall. The `allow-internal-inbound` rule matches the VPC's VNI. Multicast
-packets use fleet VNI `77` and miss that rule even when both instances are
-in the same VPC.
+firewall. A firewall rule allowing inbound traffic from the current VPC
+matches on the VPC's VNI. Multicast packets use fleet VNI `77` and will never
+match this rule, even when both instances are in the same VPC.
 
 For multicast UDP, the receiving VPC needs an inbound allow that covers
 the receiving instances and the application's UDP destination port. The

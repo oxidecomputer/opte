@@ -14,7 +14,7 @@
 //! - Double subscribe is idempotent and does not duplicate delivery.
 //! - Unsubscribe is idempotent and safe when not previously subscribed.
 //! - Rx drops multicast on a VNI other than the fleet VNI before and after
-//!   the flow enters the UFT. The unicast-outer case uses an existing flow.
+//!   the flow enters the UFT.
 
 use anyhow::Context;
 use anyhow::Result;
@@ -45,7 +45,6 @@ use xde_tests::SNOOP_TIMEOUT_EXPECT_NONE;
 use xde_tests::SnoopGuard;
 use xde_tests::UNDERLAY_TEST_DEVICE;
 use xde_tests::inject_underlay_mcast_v4;
-use xde_tests::inject_underlay_unicast_v4;
 
 #[test]
 fn test_subscribe_without_m2p_mapping() -> Result<()> {
@@ -967,25 +966,7 @@ fn test_rx_rejects_bad_vni() -> Result<()> {
     injected?;
     captured.unwrap();
 
-    assert_rejected(port_vni, "with the flow in the UFT")?;
-
-    // Repeat the same inner flow with a unicast outer address and the port's
-    // VNI. The successful delivery above populated the UFT.
-    assert_dropped(
-        "mcast_rx_unicast_outer",
-        &dev_name_b,
-        &filter,
-        "multicast with a unicast outer address",
-        || {
-            inject_underlay_unicast_v4(
-                &topol.nodes[1].port,
-                inner_src,
-                mcast_group,
-                MCAST_TEST_PORT,
-                payload,
-            )
-        },
-    )
+    assert_rejected(port_vni, "with the flow in the UFT")
 }
 
 fn assert_dropped(

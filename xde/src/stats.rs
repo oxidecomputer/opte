@@ -105,9 +105,6 @@ pub struct XdeStats {
     /// Note: This is counted whether or not this sled has multicast
     /// subscribers.
     mcast_rx_bad_vni: KStatU64,
-    /// The number of Rx packets dropped for having a multicast inner
-    /// destination with a unicast outer destination.
-    mcast_rx_unicast_outer: KStatU64,
 }
 
 impl XdeStats {
@@ -169,10 +166,6 @@ impl XdeStats {
 
     pub fn mcast_rx_bad_vni(&self) -> &KStatU64 {
         &self.mcast_rx_bad_vni
-    }
-
-    pub fn mcast_rx_unicast_outer(&self) -> &KStatU64 {
-        &self.mcast_rx_unicast_outer
     }
 
     pub fn parse_error(&self, dir: Direction, err: &ParseError) {
