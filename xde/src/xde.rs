@@ -4628,15 +4628,14 @@ fn mcast_unsubscribe_all_hdlr(
         // Translate overlay group to underlay IPv6 if M2P mapping exists.
         // For unsubscribe-all, if no M2P mapping exists, we return success (no-op).
         let Some(group_key) = state.m2p.get(&req.group) else {
-            refresh_maps(
-                devs,
-                token
-                    .underlay
-                    .as_ref()
-                    .expect("underlay must exist while ports exist"),
-                &token.mcast_fwd,
-                RefreshScope::Multicast,
-            );
+            if let Some(underlay) = token.underlay.as_ref() {
+                refresh_maps(
+                    devs,
+                    underlay,
+                    &token.mcast_fwd,
+                    RefreshScope::Multicast,
+                );
+            }
             return Ok(NoResp::default());
         };
 
@@ -4651,15 +4650,9 @@ fn mcast_unsubscribe_all_hdlr(
             group_ptr,
             DEFAULT_MULTICAST_VNI as uintptr_t,
         );
-        refresh_maps(
-            devs,
-            token
-                .underlay
-                .as_ref()
-                .expect("underlay must exist while ports exist"),
-            &token.mcast_fwd,
-            RefreshScope::Ports,
-        );
+        if let Some(underlay) = token.underlay.as_ref() {
+            refresh_maps(devs, underlay, &token.mcast_fwd, RefreshScope::Ports);
+        }
     }
 
     Ok(NoResp::default())
