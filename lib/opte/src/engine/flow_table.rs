@@ -1218,7 +1218,7 @@ impl<S: FlowState> FlowEntry<S> {
             children.is_empty()
         };
 
-        liveness.is_dead() || (not_relied_on && self.is_ttl_expired(now))
+        not_relied_on && (liveness.is_dead() || self.is_ttl_expired(now))
     }
 
     /// Returns whether this flow entry is past its policy's expiry time.
