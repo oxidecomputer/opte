@@ -48,14 +48,20 @@ use xde_tests::inject_underlay_mcast_v4;
 
 #[test]
 fn test_subscribe_without_m2p_mapping() -> Result<()> {
-    let topol = xde_tests::two_node_topology()?;
+    let hdl = OpteHdl::open()?;
     let mcast_group = Ipv4Addr::from([224, 1, 2, 99]);
 
-    let res = topol.nodes[0].port.subscribe_multicast(mcast_group.into());
+    let res = hdl.mcast_subscribe(&McastSubscribeReq {
+        port_name: "this_port_does_not_exist_anywhere".to_string(),
+        group: mcast_group.into(),
+        filter: SourceFilter::default(),
+    });
 
+    let err =
+        res.expect_err("Expected error when subscribing without M2P mapping");
     assert!(
-        res.is_err(),
-        "Expected error when subscribing without M2P mapping, got Ok"
+        format!("{err:?}").contains("no underlay mapping"),
+        "Expected 'no underlay mapping' error, got: {err:?}",
     );
 
     Ok(())
@@ -102,7 +108,7 @@ fn test_subscribe_ff04_direct_without_m2p() -> Result<()> {
 #[test]
 fn test_subscribe_nonexistent_port() -> Result<()> {
     let hdl = OpteHdl::open()?;
-    let mcast_group = Ipv4Addr::from([224, 1, 2, 100]);
+    let mcast_group: Ipv6Addr = "ff04::e001:2fe".parse().unwrap();
 
     let res = hdl.mcast_subscribe(&McastSubscribeReq {
         port_name: "this_port_does_not_exist_anywhere".to_string(),
@@ -110,9 +116,11 @@ fn test_subscribe_nonexistent_port() -> Result<()> {
         filter: SourceFilter::default(),
     });
 
+    let err =
+        res.expect_err("Expected error when subscribing non-existent port");
     assert!(
-        res.is_err(),
-        "Expected error when subscribing non-existent port, got Ok"
+        format!("{err:?}").contains("PortNotFound"),
+        "Expected PortNotFound error, got: {err:?}",
     );
 
     Ok(())
@@ -120,12 +128,11 @@ fn test_subscribe_nonexistent_port() -> Result<()> {
 
 #[test]
 fn test_subscribe_unicast_ip_as_group() -> Result<()> {
-    let topol = xde_tests::two_node_topology()?;
     let hdl = OpteHdl::open()?;
 
     let unicast_ip = Ipv4Addr::from([10, 0, 0, 1]);
     let res = hdl.mcast_subscribe(&McastSubscribeReq {
-        port_name: topol.nodes[0].port.name().to_string(),
+        port_name: "this_port_does_not_exist_anywhere".to_string(),
         group: unicast_ip.into(),
         filter: SourceFilter::default(),
     });
@@ -144,7 +151,6 @@ fn test_subscribe_source_family_mismatch() -> Result<()> {
     // Verify that a source whose address family differs from the group's
     // is rejected outright.
 
-    let topol = xde_tests::two_node_topology()?;
     let hdl = OpteHdl::open()?;
 
     let v4_group = Ipv4Addr::from([224, 1, 2, 109]);
@@ -156,7 +162,7 @@ fn test_subscribe_source_family_mismatch() -> Result<()> {
         [(v4_group.into(), v6_src.into()), (v6_group.into(), v4_src.into())]
     {
         let res = hdl.mcast_subscribe(&McastSubscribeReq {
-            port_name: topol.nodes[0].port.name().to_string(),
+            port_name: "this_port_does_not_exist_anywhere".to_string(),
             group,
             filter: SourceFilter::Include([src].into_iter().collect()),
         });
@@ -254,21 +260,32 @@ fn test_double_subscribe() -> Result<()> {
 fn test_unsubscribe_never_subscribed() -> Result<()> {
     let topol = xde_tests::two_node_topology()?;
     let hdl = OpteHdl::open()?;
-    let mcast_group = Ipv4Addr::from([224, 1, 2, 102]);
 
-    let res = hdl.mcast_unsubscribe(&McastUnsubscribeReq {
-        port_name: topol.nodes[0].port.name().to_string(),
-        group: mcast_group.into(),
+    for group in ["224.1.2.102", "ff02::1:3", "ff0e::1:3"] {
+        let res = hdl.mcast_unsubscribe(&McastUnsubscribeReq {
+            port_name: topol.nodes[0].port.name().to_string(),
+            group: group.parse().unwrap(),
+        });
+        assert!(
+            res.is_ok(),
+            "Unsubscribe for {group} should be a no-op (Ok), got: {res:?}"
+        );
+    }
+
+    // Without an M2P mapping, unsubscribe_all should succeed.
+    let res = hdl.mcast_unsubscribe_all(&McastUnsubscribeAllReq {
+        group: Ipv4Addr::from([224, 1, 2, 106]).into(),
     });
-
-    assert!(res.is_ok(), "Unsubscribe should be a no-op (Ok), got: {res:?}");
+    assert!(
+        res.is_ok(),
+        "mcast_unsubscribe_all without M2P should succeed, got: {res:?}"
+    );
 
     Ok(())
 }
 
 #[test]
 fn test_stale_clear_m2p_preserves_live_mapping() -> Result<()> {
-    let _topol = xde_tests::two_node_topology()?;
     let hdl = OpteHdl::open()?;
     let mcast_group = Ipv4Addr::from([224, 1, 2, 104]);
     let underlay = |last: u8| {
@@ -287,6 +304,32 @@ fn test_stale_clear_m2p_preserves_live_mapping() -> Result<()> {
     })?;
 
     assert_eq!(m2p_lookup(&hdl, mcast_group)?, Some(live.underlay));
+
+    Ok(())
+}
+
+#[test]
+fn test_unsubscribe_all_without_ports() -> Result<()> {
+    let hdl = OpteHdl::open()?;
+    let ports = hdl.list_ports()?.ports;
+    ensure!(ports.is_empty(), "expected no xde ports, found {ports:?}");
+    let _ = hdl.clear_xde_underlay();
+
+    let unmapped = Ipv4Addr::from([224, 1, 2, 110]);
+    hdl.mcast_unsubscribe_all(&McastUnsubscribeAllReq {
+        group: unmapped.into(),
+    })?;
+
+    let mapped = Ipv4Addr::from([224, 1, 2, 111]);
+    let underlay = MulticastUnderlay::new(Ipv6Addr::from([
+        0xff, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        224, 1, 2, 111,
+    ]))
+    .unwrap();
+    let _mcast = MulticastGroup::new(mapped.into(), underlay)?;
+    hdl.mcast_unsubscribe_all(&McastUnsubscribeAllReq {
+        group: mapped.into(),
+    })?;
 
     Ok(())
 }
@@ -364,7 +407,9 @@ fn test_subscribe_then_clear_m2p() -> Result<()> {
 
 #[test]
 fn test_set_mcast_fwd_rejects_non_default_vni() -> Result<()> {
-    let topol = xde_tests::two_node_topology()?;
+    const FAKE_SWITCH_ADDR: Ipv6Addr =
+        Ipv6Addr::from_const([0xfd77, 0, 0, 0, 0, 0, 0, 1]);
+
     let hdl = OpteHdl::open()?;
 
     let mcast_group = Ipv4Addr::from([224, 1, 2, 200]);
@@ -378,24 +423,26 @@ fn test_set_mcast_fwd_rejects_non_default_vni() -> Result<()> {
 
     // Use a non-default VNI and multicast next hop address checks separately
     let bad_vni = Vni::new(DEFAULT_MULTICAST_VNI + 1)?;
-    let fake_switch_addr = topol.nodes[1].port.underlay_ip().into();
 
     let res = hdl.set_mcast_fwd(&oxide_vpc::api::SetMcastForwardingReq {
         underlay,
         next_hops: vec![oxide_vpc::api::McastForwardingNextHop {
-            next_hop: NextHopV6::new(fake_switch_addr, bad_vni),
+            next_hop: NextHopV6::new(FAKE_SWITCH_ADDR, bad_vni),
             replication: Replication::External,
             source_filter: SourceFilter::default(),
         }],
     });
 
-    assert!(res.is_err(), "set_mcast_fwd should reject non-default VNI");
+    let err = res.expect_err("set_mcast_fwd should reject non-default VNI");
+    assert!(
+        format!("{err:?}").contains("multicast next hop VNI must be"),
+        "Expected a multicast next hop VNI error, got: {err:?}"
+    );
     Ok(())
 }
 
 #[test]
 fn test_set_mcast_fwd_rejects_multicast_next_hop() -> Result<()> {
-    let _topol = xde_tests::two_node_topology()?;
     let hdl = OpteHdl::open()?;
 
     let mcast_group = Ipv4Addr::from([224, 1, 2, 201]);
@@ -425,47 +472,10 @@ fn test_set_mcast_fwd_rejects_multicast_next_hop() -> Result<()> {
 }
 
 #[test]
-fn test_unsubscribe_ipv6_non_underlay_scopes() -> Result<()> {
-    // This test only needs an OPTE port to exist, not IPv6 data plane.
-    let topol = xde_tests::two_node_topology()?;
-    let hdl = OpteHdl::open()?;
-
-    // ff02::/16 (link-local) and ff0e::/16 (global) are rejected by set_m2p,
-    // so no M2P mapping can exist for these scopes. Unsubscribe should be
-    // idempotent and return Ok.
-
-    let link_local: Ipv6Addr = "ff02::1:3".parse().unwrap();
-    let global: Ipv6Addr = "ff0e::1:3".parse().unwrap();
-
-    let res_ff02 = hdl.mcast_unsubscribe(&McastUnsubscribeReq {
-        port_name: topol.nodes[0].port.name().to_string(),
-        group: link_local.into(),
-    });
-
-    assert!(
-        res_ff02.is_ok(),
-        "Unsubscribe ff02:: should be idempotent (Ok), got: {res_ff02:?}"
-    );
-
-    let res_ff0e = hdl.mcast_unsubscribe(&McastUnsubscribeReq {
-        port_name: topol.nodes[0].port.name().to_string(),
-        group: global.into(),
-    });
-
-    assert!(
-        res_ff0e.is_ok(),
-        "Unsubscribe ff0e:: should be idempotent (Ok), got: {res_ff0e:?}"
-    );
-
-    Ok(())
-}
-
-#[test]
 fn test_multiple_nexthops_accumulate() -> Result<()> {
     // Test that set_forwarding accumulates next hops like `swadm route add`:
     // - Same underlay + different next hop → add
     // - Same underlay + same next hop → replace replication mode
-    let topol = xde_tests::two_node_topology()?;
     let mcast_group = Ipv4Addr::from([224, 1, 2, 104]);
     let vni = Vni::new(DEFAULT_MULTICAST_VNI)?;
 
@@ -477,8 +487,8 @@ fn test_multiple_nexthops_accumulate() -> Result<()> {
 
     let mcast = MulticastGroup::new(mcast_group.into(), underlay)?;
 
-    let switch_a = topol.nodes[0].port.underlay_ip().into();
-    let switch_b = topol.nodes[1].port.underlay_ip().into();
+    let switch_a = Ipv6Addr::from_const([0xfd77, 0, 0, 0, 0, 0, 0, 1]);
+    let switch_b = Ipv6Addr::from_const([0xfd77, 0, 0, 0, 0, 0, 0, 2]);
 
     mcast.set_forwarding(vec![McastForwardingNextHop {
         next_hop: NextHopV6::new(switch_a, vni),
@@ -655,25 +665,6 @@ fn test_unsubscribe_all() -> Result<()> {
     assert!(
         res.is_ok(),
         "mcast_unsubscribe_all should be idempotent, got: {res:?}"
-    );
-
-    Ok(())
-}
-
-#[test]
-fn test_unsubscribe_all_without_m2p() -> Result<()> {
-    let _topol = xde_tests::two_node_topology()?;
-    let hdl = OpteHdl::open()?;
-    let mcast_group = Ipv4Addr::from([224, 1, 2, 106]);
-
-    // Without M2P mapping, unsubscribe_all should be idempotent and succeed
-    let res = hdl.mcast_unsubscribe_all(&McastUnsubscribeAllReq {
-        group: mcast_group.into(),
-    });
-
-    assert!(
-        res.is_ok(),
-        "mcast_unsubscribe_all without M2P should succeed (idempotent), got: {res:?}"
     );
 
     Ok(())
