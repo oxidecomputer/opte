@@ -6,14 +6,19 @@
 
 //! Validation tests covering multicast operations.
 //!
-//! These cover control‑plane validation and idempotence:
+//! These cover control‑plane validation and idempotence, along with Rx
+//! multicast admission:
 //! - Subscribing requires an M2P map unless the group is already a ff04::/16
 //!   underlay address.
 //! - Subscribing with non‑multicast addresses is rejected.
 //! - Double subscribe is idempotent and does not duplicate delivery.
 //! - Unsubscribe is idempotent and safe when not previously subscribed.
+//! - Rx drops multicast on a VNI other than the fleet VNI before and after
+//!   the flow enters the UFT.
 
+use anyhow::Context;
 use anyhow::Result;
+use anyhow::ensure;
 use opte_ioctl::OpteHdl;
 use oxide_vpc::api::ClearMcast2PhysReq;
 use oxide_vpc::api::ClearMcastForwardingReq;
@@ -29,12 +34,17 @@ use oxide_vpc::api::NextHopV6;
 use oxide_vpc::api::Replication;
 use oxide_vpc::api::SourceFilter;
 use oxide_vpc::api::Vni;
+use std::process::Command;
+use std::thread;
+use std::time::Duration;
+use std::time::Instant;
 use xde_tests::GENEVE_UNDERLAY_FILTER;
 use xde_tests::MCAST_TEST_PORT;
 use xde_tests::MulticastGroup;
 use xde_tests::SNOOP_TIMEOUT_EXPECT_NONE;
 use xde_tests::SnoopGuard;
 use xde_tests::UNDERLAY_TEST_DEVICE;
+use xde_tests::inject_underlay_mcast_v4;
 
 #[test]
 fn test_subscribe_without_m2p_mapping() -> Result<()> {
@@ -882,4 +892,118 @@ fn test_multiple_simultaneous_groups() -> Result<()> {
     snoop_b_for_b.assert_packet("node 1 for group B (subscribed)");
 
     Ok(())
+}
+
+#[test]
+fn test_rx_rejects_bad_vni() -> Result<()> {
+    let topol = xde_tests::two_node_topology()?;
+
+    let mcast_group = Ipv4Addr::from([224, 1, 2, 211]);
+    let mcast_vni = Vni::new(DEFAULT_MULTICAST_VNI)?;
+    let underlay = MulticastUnderlay::new(Ipv6Addr::from([
+        0xff, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        224, 1, 2, 211,
+    ]))
+    .unwrap();
+
+    let _mcast = MulticastGroup::new(mcast_group.into(), underlay)?;
+
+    let dev_name_b = topol.nodes[1].port.name().to_string();
+    let filter =
+        format!("udp and ip dst {mcast_group} and port {MCAST_TEST_PORT}");
+    let inner_src = topol.nodes[0].port.ip();
+    let payload = b"vni check";
+
+    let inject = |vni| {
+        inject_underlay_mcast_v4(
+            &underlay,
+            inner_src,
+            mcast_group,
+            vni,
+            MCAST_TEST_PORT,
+            payload,
+        )
+    };
+
+    let assert_rejected = |vni: Vni, phase| {
+        assert_dropped(
+            "mcast_rx_bad_vni",
+            &dev_name_b,
+            &filter,
+            &format!("VNI {vni} {phase}"),
+            || inject(vni),
+        )
+    };
+
+    let port_vni = topol.nodes[1].port.vni();
+    let bad_vni = Vni::new(port_vni.as_u32() + 1)?;
+    assert_ne!(bad_vni, mcast_vni);
+
+    // Without subscribers on the sled, we still count and drop a bad VNI
+    // packet.
+    assert_rejected(bad_vni, "with no subscribers")?;
+
+    topol.nodes[1]
+        .port
+        .subscribe_multicast(mcast_group.into())
+        .expect("subscribe should succeed");
+
+    assert_rejected(bad_vni, "before the flow is in the UFT")?;
+
+    let mut snoop_fleet = SnoopGuard::start(&dev_name_b, &filter)?;
+    let ctx = format!("on {dev_name_b} for the fleet multicast VNI");
+    let snoop_handle = thread::spawn(move || snoop_fleet.assert_packet(&ctx));
+    let injected = loop {
+        if snoop_handle.is_finished() {
+            break Ok(());
+        }
+        if let Err(e) = inject(mcast_vni) {
+            break Err(e);
+        }
+        thread::sleep(Duration::from_millis(100));
+    };
+    let captured = snoop_handle.join();
+    injected?;
+    captured.unwrap();
+
+    assert_rejected(port_vni, "with the flow in the UFT")
+}
+
+fn assert_dropped(
+    stat: &str,
+    dev: &str,
+    filter: &str,
+    what: &str,
+    inject: impl Fn() -> Result<()>,
+) -> Result<()> {
+    let mut snoop = SnoopGuard::start(dev, filter)?;
+    let before = read_xde_kstat(stat)?;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        inject()?;
+        thread::sleep(Duration::from_millis(100));
+        if read_xde_kstat(stat)? > before {
+            break;
+        }
+        ensure!(
+            Instant::now() < deadline,
+            "timed out waiting for XDE to drop {what}"
+        );
+    }
+    snoop.assert_no_packet(&format!("on {dev} for {what}"));
+    Ok(())
+}
+
+fn read_xde_kstat(stat: &str) -> Result<u64> {
+    let name = format!("xde:0:xde:{stat}");
+    let output = Command::new("kstat").args(["-p", &name]).output()?;
+    ensure!(
+        output.status.success(),
+        "kstat {stat} failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let value = std::str::from_utf8(&output.stdout)?
+        .strip_prefix(&format!("{name}\t"))
+        .with_context(|| format!("unexpected {stat} kstat output"))?;
+    Ok(value.trim().parse()?)
 }

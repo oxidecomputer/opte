@@ -465,8 +465,7 @@ pub fn oxide_net_setup2(
         "set:router.rules.out=2",
         // * Outbound encap
         // * Inbound decap
-        // * Inbound VNI validator (multicast)
-        "set:overlay.rules.in=2, overlay.rules.out=1",
+        "set:overlay.rules.in=1, overlay.rules.out=1",
     ]);
 
     if let Some(val) = custom_updates {

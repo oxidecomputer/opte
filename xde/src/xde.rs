@@ -505,6 +505,14 @@ unsafe extern "C" {
         next_hop: uintptr_t, // next hop address that was skipped
         filter_mode: uintptr_t, // 0 = Include, 1 = Exclude
     );
+    /// Fires when XDE drops an Rx packet before port lookup for `bad-vni`
+    /// (multicast outer destination on a VNI other than the fleet VNI).
+    pub safe fn __dtrace_probe_mcast__rx__drop(
+        af: uintptr_t,        // AF_INET or AF_INET6
+        inner_dst: uintptr_t, // inner destination
+        vni: uintptr_t,
+        reason: uintptr_t, // C string: "bad-vni"
+    );
 }
 
 fn bad_packet_parse_probe(
@@ -2910,7 +2918,6 @@ fn handle_mcast_rx(
     };
 
     // Deliver to local subscribers that accept this source.
-    // VNI validation and VPC isolation are handled by OPTE's inbound overlay layer.
     if let Some(subscribers) = devs.mcast_subscribers(&group_key) {
         for (key, filter) in subscribers {
             let Some(dev) = devs.get_by_key(*key) else {
@@ -3714,7 +3721,41 @@ fn xde_rx_one(
     let old_len = parsed_pkt.len();
 
     let ip6_dst = meta.outer_v6.destination();
+    let vni = meta.outer_encap.vni();
+
     if ip6_dst.is_multicast() {
+        let (inner_src, inner_dst) = match &meta.inner_l3 {
+            ValidL3::Ipv4(v4) => (
+                oxide_vpc::api::IpAddr::from(v4.source()),
+                oxide_vpc::api::IpAddr::from(v4.destination()),
+            ),
+            ValidL3::Ipv6(v6) => (
+                oxide_vpc::api::IpAddr::from(v6.source()),
+                oxide_vpc::api::IpAddr::from(v6.destination()),
+            ),
+        };
+
+        // Fleet multicast is only ever sent on `DEFAULT_MULTICAST_VNI`. Before
+        // any port's UFT lookup, we (also) check the VNI because the UFT is
+        // keyed on the inner flow only, with a hit applying the cached decap
+        // transform without re-running `DecapAction`'s VNI check.
+        if vni.as_u32() != DEFAULT_MULTICAST_VNI {
+            opte::engine::dbg!(
+                "mcast Rx: VNI {} is not the fleet multicast VNI",
+                vni
+            );
+            let (af, addr_ptr) = dtrace_addr(&inner_dst);
+            __dtrace_probe_mcast__rx__drop(
+                af,
+                addr_ptr,
+                vni.as_u32() as uintptr_t,
+                c"bad-vni".as_ptr().addr(),
+            );
+            let xde = get_xde_state();
+            xde.stats.vals.mcast_rx_bad_vni().incr(1);
+            return None;
+        }
+
         // Early exit: if no multicast subscribers exist on this sled, drop immediately
         // to avoid unnecessary packet processing (pullup, parsing, subscription lookups).
         if !devs.has_mcast_subscribers() {
@@ -3735,9 +3776,8 @@ fn xde_rx_one(
             pullup_len > 0,
             "pullup_len should be non-zero for valid multicast packet"
         );
-        let vni = meta.outer_encap.vni();
 
-        // Compute inner Ethernet offset and extract inner src/dst IP for multicast processing
+        // Compute inner Ethernet offset for multicast processing
         let inner_eth_off = (
             &meta.outer_eth,
             &meta.outer_v6,
@@ -3745,16 +3785,6 @@ fn xde_rx_one(
             &meta.outer_encap,
         )
             .packet_length();
-        let (inner_src, inner_dst) = match &meta.inner_l3 {
-            ValidL3::Ipv4(v4) => (
-                oxide_vpc::api::IpAddr::from(v4.source()),
-                oxide_vpc::api::IpAddr::from(v4.destination()),
-            ),
-            ValidL3::Ipv6(v6) => (
-                oxide_vpc::api::IpAddr::from(v6.source()),
-                oxide_vpc::api::IpAddr::from(v6.destination()),
-            ),
-        };
 
         // Drop the parsed packet before calling handle_mcast_rx
         drop(parsed_pkt);
@@ -3792,8 +3822,6 @@ fn xde_rx_one(
 
     // Determine where to send packet based on Geneve VNI and
     // destination MAC address.
-    let vni = meta.outer_encap.vni();
-
     let ether_dst = meta.inner_eth.destination();
 
     let port_key = VniMac::new(vni, ether_dst);
