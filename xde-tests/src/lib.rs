@@ -74,7 +74,7 @@ pub use ztest::*;
 
 /// VPC VNI for test ports, distinct from the multicast VNI so that
 /// port-keyed and multicast-keyed code paths are exercised separately.
-const TEST_VPC_VNI: u32 = 1000;
+pub const TEST_VPC_VNI: u32 = 1000;
 
 /// Ensure a zone with the given name is not present.
 ///
@@ -494,6 +494,11 @@ impl OptePort {
         self.cfg.phys_ip.into()
     }
 
+    /// Return the port's VPC VNI.
+    pub fn vni(&self) -> Vni {
+        self.cfg.vni
+    }
+
     /// Return the port name.
     pub fn name(&self) -> &str {
         &self.name
@@ -820,9 +825,9 @@ pub fn ensure_underlay_admin_scoped_route_v6(interface: &str) -> Result<()> {
 ///
 /// `underlay_group` is the outer IPv6 multicast destination (the subscribed
 /// [`MulticastUnderlay`] group). `inner_src`/`inner_dst` are the inner IPv4
-/// source (subject to source filtering) and multicast destination group. `vni` is the
-/// Geneve VNI. The Rx path keys delivery on the outer group rather than the VNI,
-/// but a well-formed value is required for the frame to parse.
+/// source (subject to source filtering) and multicast destination group. `vni`
+/// is the Geneve VNI. The Rx path finds subscribers by the outer group, but
+/// only delivers if `vni` is `DEFAULT_MULTICAST_VNI`.
 ///
 /// # Errors
 ///
@@ -853,7 +858,7 @@ pub fn inject_underlay_mcast_v4(
     let outer_group_bytes = outer_group.bytes();
 
     // Inner Ethernet header. The Rx path rewrites this destination MAC to the
-    // canonical multicast MAC derived from the inner IP, so the value set here
+    // canonical multicast MAC derived from the inner IP; the value set here
     // is overwritten before delivery.
     let inner_eth = Ethernet {
         destination: MacAddr::from([0x01, 0x00, 0x5e, 0x00, 0x00, 0x01]),
@@ -1063,6 +1068,8 @@ pub struct Topology {
 /// Tests run with `test-threads=1`, so we always use the same zone names ("a", "b").
 /// We use "omicron1" brand for faster zone startup/teardown.
 pub fn two_node_topology() -> Result<Topology> {
+    // TODO: Reuse the zones and underlay links across test cases, and reset
+    // OPTE port and multicast state between cases.
     let brand = "omicron1";
     let zone_a_name = "a";
     let zone_b_name = "b";

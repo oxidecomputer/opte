@@ -94,19 +94,16 @@ pub const BOUNDARY_SERVICES_VNI: u32 = 99u32;
 /// Default VNI for rack-wide multicast groups (no VPC association).
 /// Must match Omicron's DEFAULT_MULTICAST_VNI.
 ///
-/// This is the only VNI currently supported for multicast. OPTE rejects
-/// multicast operations (M2P mappings and forwarding entries) that specify
-/// any other VNI.
+/// Each multicast forwarding next hop must use this VNI.
 ///
 /// M2P (multicast-to-underlay) mappings are keyed by multicast group, not
 /// the VNI. All multicast traffic currently shares one rack-wide namespace,
 /// and there is no per-VPC isolation of multicast addresses.
 ///
-/// On the inbound path, the overlay layer's `MulticastVniValidator` (see
-/// [`overlay`]) accepts a multicast packet whose Geneve VNI is either this
-/// value or the receiving port's own VPC VNI, and denies otherwise.
-/// [`EncapAction`] stamps this VNI on every outbound multicast packet, so
-/// nothing today actually hits the per-VPC branch.
+/// On the inbound path, multicast is accepted only on this VNI. XDE drops
+/// anything else before a port's UFT lookup, and `DecapAction` checks it again
+/// on a UFT miss; see [`overlay`] for the details. [`EncapAction`] sets this
+/// VNI on outbound multicast packets.
 ///
 /// [`overlay`]: crate::engine::overlay
 /// [`EncapAction`]: crate::engine::overlay::EncapAction
@@ -484,7 +481,7 @@ impl Eq for TunnelEndpoint {}
 ///
 /// We save space in the VPC mappings by grouping guest
 /// Virtual-to-Physical mappings by VNI.
-#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct GuestPhysAddr {
     pub ether: MacAddr,
     pub ip: Ipv6Addr,
@@ -714,6 +711,9 @@ pub struct SetVirt2PhysReq {
 }
 
 /// Clear a mapping from VPC IP to physical network destination.
+///
+/// Removes the mapping only if its VNI, MAC, and underlay IP match `phys`;
+/// a missing or mismatched mapping is left unchanged.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct ClearVirt2PhysReq {
     pub vip: IpAddr,
@@ -742,6 +742,9 @@ pub struct SetMcast2PhysReq {
 }
 
 /// Clear a mapping from multicast group to underlay multicast address.
+///
+/// The mapping is removed iff `group` currently maps to `underlay` and is
+/// a no-op otherwise.
 ///
 /// All multicast groups use DEFAULT_MULTICAST_VNI (77) for fleet-wide multicast.
 #[derive(Clone, Debug, Deserialize, Serialize)]

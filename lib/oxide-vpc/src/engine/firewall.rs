@@ -20,7 +20,6 @@ use crate::api::RemFwRuleReq;
 use crate::api::SetFwRulesReq;
 use crate::engine::overlay::VniTag;
 use alloc::collections::BTreeSet;
-use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::num::NonZeroU32;
 use opte::api::Direction;
@@ -29,8 +28,8 @@ use opte::api::IpCidr;
 use opte::api::OpteError;
 use opte::engine::ether::ETHER_TYPE_ARP;
 use opte::engine::layer::DefaultAction;
-use opte::engine::layer::Layer;
 use opte::engine::layer::LayerActions;
+use opte::engine::layer::LayerSpec;
 use opte::engine::port::Port;
 use opte::engine::port::PortBuilder;
 use opte::engine::port::Pos;
@@ -66,13 +65,12 @@ pub fn setup(
         default_out: DefaultAction::StatefulAllow,
     };
 
-    let fw_layer =
-        Layer::new(FW_LAYER_NAME, Arc::clone(pb.name()), actions, ft_limit);
+    let fw_layer = LayerSpec::new(FW_LAYER_NAME, actions, ft_limit);
     pb.add_layer(fw_layer, Pos::First)
 }
 
 pub fn add_fw_rule(
-    port: &Port<VpcNetwork>,
+    port: &mut Port<VpcNetwork>,
     req: &AddFwRuleReq,
 ) -> Result<(), OpteError> {
     let action = match req.rule.action {
@@ -85,14 +83,14 @@ pub fn add_fw_rule(
 }
 
 pub fn rem_fw_rule(
-    port: &Port<VpcNetwork>,
+    port: &mut Port<VpcNetwork>,
     req: &RemFwRuleReq,
 ) -> Result<(), OpteError> {
     port.remove_rule(FW_LAYER_NAME, req.dir, req.id)
 }
 
 pub fn set_fw_rules(
-    port: &Port<VpcNetwork>,
+    port: &mut Port<VpcNetwork>,
     req: &SetFwRulesReq,
 ) -> Result<(), OpteError> {
     let mut in_rules = vec![];

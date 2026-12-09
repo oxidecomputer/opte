@@ -30,8 +30,8 @@ use opte::api::OpteError;
 use opte::engine::headers::IpAddr;
 use opte::engine::headers::IpCidr;
 use opte::engine::layer::DefaultAction;
-use opte::engine::layer::Layer;
 use opte::engine::layer::LayerActions;
+use opte::engine::layer::LayerSpec;
 use opte::engine::packet::InnerFlowId;
 use opte::engine::port::Port;
 use opte::engine::port::PortBuilder;
@@ -241,7 +241,7 @@ fn compute_rule_priority(cidr: &IpCidr, class: RouterClass) -> u16 {
 }
 
 pub fn setup(
-    pb: &PortBuilder,
+    pb: &mut PortBuilder,
     _cfg: &VpcCfg,
     ft_limit: core::num::NonZeroU32,
 ) -> Result<(), OpteError> {
@@ -256,8 +256,7 @@ pub fn setup(
         default_out: DefaultAction::Deny,
     };
 
-    let mut layer =
-        Layer::new(ROUTER_LAYER_NAME, Arc::clone(pb.name()), actions, ft_limit);
+    let mut layer = LayerSpec::new(ROUTER_LAYER_NAME, actions, ft_limit);
 
     // Allow multicast traffic (IPv4 224.0.0.0/4 and IPv6 ff00::/8) to bypass route lookup.
     // Multicast operates fleet-wide via M2P mappings, not through VPC routing.
@@ -394,7 +393,7 @@ fn make_rule(
 /// For the entry to be deleted it must match exactly for the
 /// destination [`IpCidr`] as well as its paired [`RouterTarget`].
 pub fn del_entry(
-    port: &Port<VpcNetwork>,
+    port: &mut Port<VpcNetwork>,
     dest: IpCidr,
     target: RouterTarget,
     class: RouterClass,
@@ -415,7 +414,7 @@ pub fn del_entry(
 ///
 /// Route the [`IpCidr`] to the specified [`RouterTarget`].
 pub fn add_entry(
-    port: &Port<VpcNetwork>,
+    port: &mut Port<VpcNetwork>,
     dest: IpCidr,
     target: RouterTarget,
     class: RouterClass,
@@ -427,7 +426,7 @@ pub fn add_entry(
 
 /// Replace the current set of router entries with the set passed in.
 pub fn replace(
-    port: &Port<VpcNetwork>,
+    port: &mut Port<VpcNetwork>,
     entries: Vec<(IpCidr, RouterTarget, RouterClass)>,
 ) -> Result<NoResp, OpteError> {
     let mut out_rules = Vec::with_capacity(entries.len());

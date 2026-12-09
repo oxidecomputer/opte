@@ -69,19 +69,22 @@
 //!
 //! ## Ingress and egress
 //!
-//! The two directions rely on different state. Guest-originated (Tx) traffic
-//! reaches [`EncapAction`], which resolves the destination through M2P per
-//! flow and denies the send when no such mapping exists. Removing a mapping
+//! The two directions rely on separate state. Guest-originated (Tx)
+//! traffic reaches [`EncapAction`], which resolves the destination through M2P
+//! per flow and denies the send when no such mapping exists. Removing a mapping
 //! prevents new flows from establishing, while established ones keep
 //! encapsulating until they eventually age out.
 //!
-//! Rx from the underlay never reads the M2P table. XDE looks up subscribers
-//! by the outer IPv6 destination (the admin-local underlay group read from
-//! the outer header) while the packet is still encapsulated, applies each
-//! member's source filter, and delivers a copy to each remaining port. Each
-//! copy is then decapsulated by that port's inbound processing. This covers
-//! sends from guests on other sleds as well as traffic from outside the
-//! rack.
+//! On underlay Rx, XDE checks the fleet VNI before looking up subscribers
+//! by outer IPv6 destination. It passes a copy to the inbound pipeline of
+//! each port whose subscription accepts the source. This covers sends from
+//! guests on other sleds as well as traffic from outside the rack.
+//!
+//! A UFT entry holds the transforms `DecapAction` produced for a given
+//! flow (e.g., stripping the Geneve encapsulation), but the flow key doesn't
+//! capture the VNI. A later arriving packet on another VNI with the same inner
+//! flow could also match this entry. A hit reuses the cached transforms without
+//! re-running inbound policy, which can depend on this missing Geneve VNI.
 //!
 //! M2P reaches Rx only through the subscribe and unsubscribe ioctls, which
 //! translate the overlay group a port names into the underlay group it
@@ -93,8 +96,8 @@
 //!  Tx  guest -> gateway -> EncapAction --M2P--> ff04::e9fc:1 -> switch (PRE)
 //!                                    deny when unmapped
 //!
-//!  Rx  ff04::e9fc:1 -> XDE subscriptions + source filter -> per-port copy
-//!                       -> port inbound (decap) -> guest
+//!  Rx  ff04::e9fc:1 -> XDE VNI check + subscriptions + source filter
+//!                       -> per-port copy -> port inbound (decap) -> guest
 //!                       M2P used at (un)subscribe time (not here)
 //! ```
 //!
@@ -116,6 +119,7 @@ use crate::engine::geneve::OxideOptionType;
 use crate::engine::geneve::ValidOxideOption;
 use alloc::borrow::Cow;
 use alloc::collections::BTreeSet;
+use alloc::collections::btree_map;
 use alloc::collections::btree_map::BTreeMap;
 use alloc::string::String;
 use alloc::string::ToString;
@@ -151,8 +155,8 @@ use opte::engine::ip::v6::Ipv6Addr;
 use opte::engine::ip::v6::Ipv6Cidr;
 use opte::engine::ip::v6::Ipv6Push;
 use opte::engine::layer::DefaultAction;
-use opte::engine::layer::Layer;
 use opte::engine::layer::LayerActions;
+use opte::engine::layer::LayerSpec;
 use opte::engine::nat::ExternalIpTag;
 use opte::engine::packet::InnerFlowId;
 use opte::engine::packet::MblkPacketData;
@@ -168,8 +172,6 @@ use opte::engine::rule::GenHtError;
 use opte::engine::rule::GenHtResult;
 use opte::engine::rule::HdrTransform;
 use opte::engine::rule::MappingResource;
-use opte::engine::rule::MetaAction;
-use opte::engine::rule::ModMetaResult;
 use opte::engine::rule::Resource;
 use opte::engine::rule::ResourceEntry;
 use opte::engine::rule::Rule;
@@ -179,7 +181,7 @@ use poptrie::Poptrie;
 pub const OVERLAY_LAYER_NAME: &c8str::C8Str = c8str::c8!("overlay");
 
 pub fn setup(
-    pb: &PortBuilder,
+    pb: &mut PortBuilder,
     cfg: &VpcCfg,
     v2p: Arc<Virt2Phys>,
     m2p: Arc<Mcast2Phys>,
@@ -198,34 +200,22 @@ pub fn setup(
     // Action Index 1
     let decap = Action::Static(Arc::new(DecapAction::new()));
 
-    // Action Index 2 - Multicast VNI validator
-    let vni_validator =
-        Action::Meta(Arc::new(MulticastVniValidator::new(cfg.vni)));
-
     let actions = LayerActions {
-        actions: vec![encap, decap, vni_validator],
+        actions: vec![encap, decap],
         default_in: DefaultAction::Deny,
         default_out: DefaultAction::Deny,
     };
 
-    let mut layer = Layer::new(
-        OVERLAY_LAYER_NAME,
-        Arc::clone(pb.name()),
-        actions,
-        ft_limit,
-    );
+    let mut layer = LayerSpec::new(OVERLAY_LAYER_NAME, actions, ft_limit);
 
     // Outbound: encapsulation (priority 1)
     let encap_rule = Rule::match_any(1, layer.action(0).unwrap());
     layer.add_rule(Direction::Out, encap_rule);
 
-    // Inbound: decapsulation (priority 1 - runs first, sets ACTION_META_VNI)
+    // Decap checks the fleet VNI for multicast and sets `VniTag` on accepted
+    // packets without the Geneve External option.
     let decap_rule = Rule::match_any(1, layer.action(1).unwrap());
     layer.add_rule(Direction::In, decap_rule);
-
-    // Inbound: VNI validation (priority 2 - runs after decap)
-    let vni_check_rule = Rule::match_any(2, layer.action(2).unwrap());
-    layer.add_rule(Direction::In, vni_check_rule);
 
     // NOTE The First/Last positions cannot fail; perhaps I should
     // improve the API to avoid the unwrap().
@@ -665,7 +655,7 @@ impl StaticAction for DecapAction {
         &self,
         // The decap action is only used for inbound.
         _dir: Direction,
-        _flow_id: &InnerFlowId,
+        flow_id: &InnerFlowId,
         pkt_meta: &MblkPacketData,
         action_meta: &mut ActionMeta,
     ) -> GenHtResult {
@@ -695,6 +685,16 @@ impl StaticAction for DecapAction {
             }
         };
 
+        // The router rejects multicast destination CIDRs in route entries.
+        // Its priority-0 rule passes multicast through before any route
+        // can match. On Tx, `EncapAction` uses the `ff04::/16` group from
+        // M2P and encapsulates on the fleet VNI (77).
+        if flow_id.dst_ip().is_multicast()
+            && vni.as_u32() != DEFAULT_MULTICAST_VNI
+        {
+            return Ok(AllowOrDeny::Deny);
+        }
+
         // We only conditionally add this metadata because the
         // `Address::VNI` filter uses it to select VPC-originated
         // traffic.
@@ -716,67 +716,6 @@ impl StaticAction for DecapAction {
 
     fn implicit_preds(&self) -> (Vec<Predicate>, Vec<DataPredicate>) {
         (vec![], vec![])
-    }
-}
-
-/// Validate VNI for inbound multicast traffic in the overlay layer.
-///
-/// All outbound multicast packets are currently encapsulated with VNI 77
-/// (DEFAULT_MULTICAST_VNI) for fleet-wide delivery. See [`EncapAction::gen_ht`].
-///
-/// ## Validation Policy on Rx Path
-/// This validator accepts multicast packets with either of two VNI values:
-/// - **VNI 77 (DEFAULT_MULTICAST_VNI)**: Fleet-wide multicast, accepted by all
-///   ports regardless of VPC, giving rack-wide delivery.
-/// - **Guest's VPC VNI**: reserved for per-VPC multicast isolation, which no
-///   current encapsulation exercises.
-///
-/// The validator enforces VPC isolation by rejecting multicast packets with
-/// VNI values that don't match either the fleet-wide VNI or this port's VPC.
-struct MulticastVniValidator {
-    my_vni: Vni,
-}
-
-impl MulticastVniValidator {
-    fn new(vni: Vni) -> Self {
-        Self { my_vni: vni }
-    }
-}
-
-impl MetaAction for MulticastVniValidator {
-    fn mod_meta(
-        &self,
-        flow: &InnerFlowId,
-        action_meta: &mut ActionMeta,
-    ) -> ModMetaResult {
-        // Only validate if this is multicast traffic
-        if !flow.dst_ip().is_multicast() {
-            return Ok(AllowOrDeny::Allow(()));
-        }
-
-        // Check VNI from action metadata (set by DecapAction)
-        if let Ok(VniTag(pkt_vni)) = action_meta.get_typed() {
-            let mcast_vni = Vni::new(DEFAULT_MULTICAST_VNI).unwrap();
-            // Allow if VNI matches this VPC or fleet-wide multicast VNI
-            if pkt_vni == self.my_vni || pkt_vni == mcast_vni {
-                return Ok(AllowOrDeny::Allow(()));
-            }
-            // VNI mismatch or parse error - deny
-            return Ok(AllowOrDeny::Deny);
-        }
-        // No VNI in metadata means external packet - allow
-        // (external packets don't have ACTION_META_VNI set per DecapAction logic)
-        Ok(AllowOrDeny::Allow(()))
-    }
-
-    fn implicit_preds(&self) -> (Vec<Predicate>, Vec<DataPredicate>) {
-        (vec![], vec![])
-    }
-}
-
-impl fmt::Display for MulticastVniValidator {
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        write!(f, "mcast-vni-validator")
     }
 }
 
@@ -804,19 +743,18 @@ impl VpcMappings {
         v2p.clone()
     }
 
-    /// Delete the mapping for the given VIP in the given VNI.
+    /// Delete the mapping for `vip` in `phys.vni` if its MAC and underlay IP
+    /// match `phys`.
     ///
-    /// Return the existing entry, if there is one.
+    /// Returns the removed entry or `None` if the mapping is missing or
+    /// mismatched.
     pub fn del(&self, vip: &IpAddr, phys: &PhysNet) -> Option<PhysNet> {
-        match self.inner.lock().get(&phys.vni) {
-            Some(v2p) => v2p.remove(vip).map(|guest_phys| PhysNet {
-                ether: guest_phys.ether,
-                ip: guest_phys.ip,
-                vni: phys.vni,
-            }),
+        let expected = GuestPhysAddr::from(*phys);
+        let lock = self.inner.lock();
+        let v2p = lock.get(&phys.vni)?;
+        let removed = v2p.remove_if(vip, |_, current| *current == expected)?;
 
-            None => None,
-        }
+        Some(PhysNet { ether: removed.ether, ip: removed.ip, vni: phys.vni })
     }
 
     /// Iterate all VPC mappings and produce a [`DumpVirt2PhysResp`].
@@ -1124,6 +1062,27 @@ impl MappingResource for Virt2Phys {
         }
     }
 
+    fn remove_if(
+        &self,
+        vip: &Self::Key,
+        pred: impl FnOnce(&Self::Key, &Self::Entry) -> bool,
+    ) -> Option<Self::Entry> {
+        match vip {
+            IpAddr::Ip4(ip4) => match self.ip4.lock().entry(*ip4) {
+                btree_map::Entry::Occupied(e) if pred(vip, e.get()) => {
+                    Some(e.remove())
+                }
+                _ => None,
+            },
+            IpAddr::Ip6(ip6) => match self.ip6.lock().entry(*ip6) {
+                btree_map::Entry::Occupied(e) if pred(vip, e.get()) => {
+                    Some(e.remove())
+                }
+                _ => None,
+            },
+        }
+    }
+
     fn set(&self, vip: Self::Key, phys: GuestPhysAddr) -> Option<Self::Entry> {
         match vip {
             IpAddr::Ip4(ip4) => self.ip4.lock().insert(ip4, phys),
@@ -1176,10 +1135,31 @@ impl MappingResource for Mcast2Phys {
         }
     }
 
-    fn remove(&self, vip: &Self::Key) -> Option<Self::Entry> {
-        match vip {
+    fn remove(&self, group: &Self::Key) -> Option<Self::Entry> {
+        match group {
             IpAddr::Ip4(ip4) => self.ip4.lock().remove(ip4),
             IpAddr::Ip6(ip6) => self.ip6.lock().remove(ip6),
+        }
+    }
+
+    fn remove_if(
+        &self,
+        group: &Self::Key,
+        pred: impl FnOnce(&Self::Key, &Self::Entry) -> bool,
+    ) -> Option<Self::Entry> {
+        match group {
+            IpAddr::Ip4(ip4) => match self.ip4.lock().entry(*ip4) {
+                btree_map::Entry::Occupied(e) if pred(group, e.get()) => {
+                    Some(e.remove())
+                }
+                _ => None,
+            },
+            IpAddr::Ip6(ip6) => match self.ip6.lock().entry(*ip6) {
+                btree_map::Entry::Occupied(e) if pred(group, e.get()) => {
+                    Some(e.remove())
+                }
+                _ => None,
+            },
         }
     }
 
@@ -1187,6 +1167,91 @@ impl MappingResource for Mcast2Phys {
         match vip {
             IpAddr::Ip4(ip4) => self.ip4.lock().insert(ip4, mcast),
             IpAddr::Ip6(ip6) => self.ip6.lock().insert(ip6, mcast),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const VIP4: IpAddr = IpAddr::Ip4(Ipv4Addr::from_const([172, 30, 0, 5]));
+    const VIP6: IpAddr =
+        IpAddr::Ip6(Ipv6Addr::from_const([0xfd00, 0, 0, 0, 0, 0, 0, 5]));
+    const GROUP4: IpAddr = IpAddr::Ip4(Ipv4Addr::from_const([233, 252, 0, 1]));
+    const GROUP6: IpAddr =
+        IpAddr::Ip6(Ipv6Addr::from_const([0xff0e, 0, 0, 0, 0, 0, 0, 1]));
+
+    fn sled_a() -> GuestPhysAddr {
+        GuestPhysAddr {
+            ether: MacAddr::from_const([0xa8, 0x40, 0x25, 0xf0, 0, 1]),
+            ip: Ipv6Addr::from_const([0xfd00, 0, 0, 1, 0, 0, 0, 1]),
+        }
+    }
+
+    fn sled_b() -> GuestPhysAddr {
+        GuestPhysAddr {
+            ether: sled_a().ether,
+            ip: Ipv6Addr::from_const([0xfd00, 0, 0, 2, 0, 0, 0, 1]),
+        }
+    }
+
+    fn underlay(last: u16) -> MulticastUnderlay {
+        MulticastUnderlay::new(Ipv6Addr::from_const([
+            0xff04, 0, 0, 0, 0, 0, 0, last,
+        ]))
+        .unwrap()
+    }
+
+    fn phys_net(addr: GuestPhysAddr, vni: u32) -> PhysNet {
+        PhysNet { ether: addr.ether, ip: addr.ip, vni: Vni::new(vni).unwrap() }
+    }
+
+    #[test]
+    fn v2p_stale_del_keeps_live_mapping() {
+        let other_mac = GuestPhysAddr {
+            ether: MacAddr::from_const([0xa8, 0x40, 0x25, 0xf0, 0, 2]),
+            ip: sled_b().ip,
+        };
+        for vip in [VIP4, VIP6] {
+            let mappings = VpcMappings::new();
+            mappings.add(vip, phys_net(sled_a(), 7));
+            let v2p = mappings.add(vip, phys_net(sled_b(), 7));
+
+            assert!(mappings.del(&vip, &phys_net(sled_a(), 7)).is_none());
+            assert!(mappings.del(&vip, &phys_net(other_mac, 7)).is_none());
+            assert!(mappings.del(&vip, &phys_net(sled_b(), 8)).is_none());
+            assert_eq!(v2p.get(&vip), Some(sled_b()));
+
+            let removed = mappings.del(&vip, &phys_net(sled_b(), 7)).unwrap();
+            assert_eq!(removed.ether, sled_b().ether);
+            assert_eq!(removed.ip, sled_b().ip);
+            assert_eq!(removed.vni, Vni::new(7u32).unwrap());
+            assert!(v2p.get(&vip).is_none());
+            assert!(mappings.del(&vip, &phys_net(sled_b(), 7)).is_none());
+        }
+    }
+
+    #[test]
+    fn m2p_stale_remove_keeps_live_mapping() {
+        for group in [GROUP4, GROUP6] {
+            let m2p = Mcast2Phys::new();
+            m2p.set(group, underlay(1));
+            m2p.set(group, underlay(2));
+
+            assert!(
+                m2p.remove_if(&group, |_, addr| *addr == underlay(1)).is_none()
+            );
+            assert_eq!(m2p.get(&group), Some(underlay(2)));
+
+            assert_eq!(
+                m2p.remove_if(&group, |_, addr| *addr == underlay(2)),
+                Some(underlay(2))
+            );
+            assert!(m2p.get(&group).is_none());
+            assert!(
+                m2p.remove_if(&group, |_, addr| *addr == underlay(2)).is_none()
+            );
         }
     }
 }

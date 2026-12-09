@@ -307,12 +307,11 @@ fn test_multicast_rx_only_delivery() -> Result<()> {
 
     // Inject a raw underlay frame. The inner source mirrors a remote sender
     // (node 0's overlay address). Note that delivery is keyed on the outer
-    // group, not the arrival VNIC or VNI.
+    // group, not the arrival VNIC (the VNI must be `DEFAULT_MULTICAST_VNI`).
     //
-    // `SnoopGuard::start` spawns `snoop` and returns before the capture is
-    // actually live, so a single frame can race ahead of snoop and be missed.
-    // We therefore re-inject until the capture observes a frame; the resulting
-    // duplicate multicast deliveries are harmless.
+    // `SnoopGuard::start` waits for snoop to report the device bind. A single
+    // send can still miss the receiver capture. Retry until snoop captures
+    // a packet.
     //
     // Injection runs on this initial thread by design. illumos privileges are
     // per-LWP, and `dlpi_open` resolves the link through a dlmgmtd door call

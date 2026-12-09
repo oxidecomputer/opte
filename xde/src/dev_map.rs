@@ -66,14 +66,9 @@ pub struct DevMap {
     /// Subscriptions keyed by underlay IPv6 multicast group (admin-scoped ff04::/16).
     /// Each port has its own source filter for per-member filtering.
     ///
-    /// The outer group key carries no VNI, as all multicast traffic currently
-    /// uses `oxide_vpc::api::DEFAULT_MULTICAST_VNI`, so a VNI component would
-    /// be constant. The per-member `VniMac` keys still carry each port's VPC
-    /// VNI. Both outbound encapsulation and the forwarding ioctls require
-    /// that value. Delivery is gated by the subscription itself and by the
-    /// per-member source filter. There is no VPC-level isolation for
-    /// multicast right now, as the inbound overlay layer's VNI validator
-    /// accepts either the fleet VNI or the port's own VPC VNI.
+    /// Member keys use the receiving port's VPC VNI. Underlay Rx checks the
+    /// fleet VNI before fanout. Local Tx fanout uses the fleet VNI from
+    /// encapsulation. Both paths apply the member's source filter.
     mcast_groups: BTreeMap<MulticastUnderlay, BTreeMap<VniMac, SourceFilter>>,
 }
 

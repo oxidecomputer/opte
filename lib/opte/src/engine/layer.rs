@@ -35,6 +35,7 @@ use crate::api::DumpLayerResp;
 use crate::d_error::DError;
 #[cfg(all(not(feature = "std"), not(test)))]
 use crate::d_error::LabelBlock;
+use crate::ddi::kstat;
 use crate::ddi::kstat::KStatNamed;
 use crate::ddi::kstat::KStatProvider;
 use crate::ddi::kstat::KStatU64;
@@ -67,13 +68,27 @@ use opte_api::RuleTableEntryDump;
 #[derive(Debug)]
 pub enum LayerError {
     BodyTransform(BodyTransformError),
-    FlowTableFull { layer: &'static str, dir: Direction },
+    FlowTableFull {
+        layer: &'static str,
+        dir: Direction,
+    },
     GenDesc(rule::GenDescError),
     GenBodyTransform(GenBtError),
-    GenHdrTransform { layer: &'static str, err: rule::GenHtError },
+    GenHdrTransform {
+        layer: &'static str,
+        err: rule::GenHtError,
+    },
     GenPacket(rule::GenErr),
     HeaderTransform(HdrTransformError),
     ModMeta(String),
+    /// A flow entry had more than the maximum number of parallel slowpath holds.
+    EntryTooBusy,
+    /// A flow entry was unexpectedly moved to `Dead`.
+    ///
+    /// This should never occur for a layer -- UFT and TCP entries will never
+    /// mark their parents as killed, and all their cleanup and slowpath
+    /// processing occur under a write lock.
+    UnexpectedlyKilled,
 }
 
 impl From<GenBtError> for LayerError {
@@ -233,7 +248,7 @@ impl LayerFlowTable {
     /// Clear all flow table entries.
     fn clear(&mut self) {
         self.ft_in.clear();
-        self.ft_out.clear();
+        self.ft_out.clear_raw();
         self.count = 0;
     }
 
@@ -252,33 +267,37 @@ impl LayerFlowTable {
         self.count = self.ft_out.num_flows();
     }
 
-    fn get_in(&self, flow: &InnerFlowId) -> EntryState<'_, ActionDescEntry> {
-        match self.ft_in.get(flow) {
+    fn get_in(
+        &self,
+        flow: &InnerFlowId,
+    ) -> result::Result<EntryState<'_, ActionDescEntry>, LayerError> {
+        match self.ft_in.get_and_hold(flow)? {
             Some(entry) => {
                 entry.hit();
                 if entry.is_dirty() {
-                    EntryState::Dirty(entry)
+                    Ok(EntryState::Dirty(entry))
                 } else {
-                    EntryState::Clean(entry)
+                    Ok(EntryState::Clean(entry))
                 }
             }
-
-            None => EntryState::None,
+            _ => Ok(EntryState::None),
         }
     }
 
-    fn get_out(&self, flow: &InnerFlowId) -> EntryState<'_, LftOutEntry> {
-        match self.ft_out.get(flow) {
+    fn get_out(
+        &self,
+        flow: &InnerFlowId,
+    ) -> result::Result<EntryState<'_, LftOutEntry>, LayerError> {
+        match self.ft_out.get_and_hold(flow)? {
             Some(entry) => {
                 entry.hit();
                 if entry.is_dirty() {
-                    EntryState::Dirty(entry)
+                    Ok(EntryState::Dirty(entry))
                 } else {
-                    EntryState::Clean(entry)
+                    Ok(EntryState::Clean(entry))
                 }
             }
-
-            None => EntryState::None,
+            _ => Ok(EntryState::None),
         }
     }
 
@@ -294,23 +313,6 @@ impl LayerFlowTable {
         flow: &InnerFlowId,
     ) -> Option<Arc<FlowEntry<LftOutEntry>>> {
         self.ft_out.remove(flow)
-    }
-
-    fn mark_clean(&mut self, dir: Direction, flow: &InnerFlowId) {
-        match dir {
-            Direction::In => {
-                let entry = self.ft_in.get(flow);
-                if let Some(entry) = entry {
-                    entry.mark_clean();
-                }
-            }
-            Direction::Out => {
-                let entry = self.ft_out.get(flow);
-                if let Some(entry) = entry {
-                    entry.mark_clean();
-                }
-            }
-        }
     }
 
     /// Mark all flow table entries as requiring revalidation after a
@@ -380,7 +382,7 @@ impl LayerFlowTable {
 }
 
 /// The result of a flowtable lookup.
-pub enum EntryState<'a, S: FlowState> {
+enum EntryState<'a, S: FlowState> {
     /// No flow entry was found matching a given flowid.
     None,
     /// An existing flow table entry was found.
@@ -555,7 +557,127 @@ enum SpaceCreated {
     Evict { in_key: InnerFlowId, out_key: InnerFlowId },
 }
 
-pub struct Layer {
+/// An inbound/outbound pair of match-action tables, specified when creating
+/// a new port.
+pub struct LayerSpec {
+    name: &'static C8Str,
+    actions: LayerActions,
+    rules_in: RuleTableCore,
+    rules_out: RuleTableCore,
+    ft_limit: NonZeroU32,
+}
+
+impl LayerSpec {
+    /// Returns the `idx`th entry of the [`LayerActions::actions`] this
+    /// layer was built from, if that entry exists.
+    pub fn action(&self, idx: usize) -> Option<Action> {
+        self.actions.actions.get(idx).cloned()
+    }
+
+    /// Insert a rule into either the in- or outbound match-action table.
+    pub fn add_rule(&mut self, dir: Direction, rule: Rule<Finalized>) {
+        match dir {
+            Direction::Out => {
+                self.rules_out.add(rule);
+            }
+
+            Direction::In => {
+                self.rules_in.add(rule);
+            }
+        }
+    }
+
+    /// Return the name of this layer.
+    pub fn name(&self) -> &str {
+        self.name
+    }
+
+    /// Define a new layer with a given name, actions, and flow table.
+    pub fn new(
+        name: &'static C8Str,
+        actions: LayerActions,
+        ft_limit: NonZeroU32,
+    ) -> Self {
+        Self {
+            name,
+            actions,
+            ft_limit,
+            rules_in: Default::default(),
+            rules_out: Default::default(),
+        }
+    }
+
+    /// Convert this specification into a full `Layer` as part of creating
+    /// a `Port`.
+    pub(crate) fn into_layer(
+        self,
+        port: Arc<C8Str>,
+    ) -> result::Result<Layer, CreateError> {
+        let LayerSpec { name, actions, rules_in, rules_out, ft_limit } = self;
+
+        let stats = KStatNamed::new(
+            "xde",
+            &format!("{port}_{name}"),
+            LayerStats::new(),
+        )
+        .map_err(|err| CreateError { name, err })?;
+
+        stats.vals.lft_capacity.set(ft_limit.get() as u64);
+        stats.vals.flow_ttl.set(FLOW_DEF_EXPIRE_SECS);
+        stats.vals.in_rules.set(rules_in.num_rules() as u64);
+        stats.vals.out_rules.set(rules_out.num_rules() as u64);
+
+        Ok(Layer {
+            actions: actions.actions,
+            default_in: actions.default_in,
+            default_in_hits: 0,
+            default_out: actions.default_out,
+            default_out_hits: 0,
+            name,
+            ft: LayerFlowTable::new(Arc::clone(&port), name, ft_limit),
+            ft_cstr: CString::new(format!("ft-{name}")).unwrap(),
+            rules_in: rules_in.into_table(
+                Arc::clone(&port),
+                name,
+                Direction::In,
+            ),
+            rules_out: rules_out.into_table(
+                Arc::clone(&port),
+                name,
+                Direction::Out,
+            ),
+            rt_cstr: CString::new(format!("rt-{name}")).unwrap(),
+            stats,
+            port,
+        })
+    }
+
+    /// Set all rules at once, in an atomic manner.
+    pub fn set_rules(
+        &mut self,
+        in_rules: Vec<Rule<Finalized>>,
+        out_rules: Vec<Rule<Finalized>>,
+    ) {
+        self.rules_in.set_rules(in_rules);
+        self.rules_out.set_rules(out_rules);
+    }
+}
+
+/// Errors encountered while converting a [`LayerSpec`] into a fully
+/// reified `Layer`.
+#[derive(Clone, Debug)]
+pub struct CreateError {
+    name: &'static C8Str,
+    err: kstat::Error,
+}
+
+impl Display for CreateError {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        write!(f, "couldn't create layer {}: {}", self.name, self.err)
+    }
+}
+
+pub(crate) struct Layer {
     port: Arc<C8Str>,
     name: &'static C8Str,
     actions: Vec<Action>,
@@ -793,40 +915,6 @@ impl Layer {
         self.name
     }
 
-    pub fn new(
-        name: &'static C8Str,
-        port: Arc<C8Str>,
-        actions: LayerActions,
-        ft_limit: NonZeroU32,
-    ) -> Self {
-        // Unwrap: We know this is fine because the stat names are
-        // generated from the LayerStats structure.
-        let stats = KStatNamed::new(
-            "xde",
-            &format!("{port}_{name}"),
-            LayerStats::new(),
-        )
-        .unwrap();
-        stats.vals.lft_capacity.set(ft_limit.get() as u64);
-        stats.vals.flow_ttl.set(FLOW_DEF_EXPIRE_SECS);
-
-        Layer {
-            actions: actions.actions,
-            default_in: actions.default_in,
-            default_in_hits: 0,
-            default_out: actions.default_out,
-            default_out_hits: 0,
-            name,
-            ft: LayerFlowTable::new(Arc::clone(&port), name, ft_limit),
-            ft_cstr: CString::new(format!("ft-{name}")).unwrap(),
-            rules_in: RuleTable::new(Arc::clone(&port), name, Direction::In),
-            rules_out: RuleTable::new(Arc::clone(&port), name, Direction::Out),
-            rt_cstr: CString::new(format!("rt-{name}")).unwrap(),
-            stats,
-            port,
-        }
-    }
-
     /// Return the number of active flows.
     pub(crate) fn num_flows(&self) -> u32 {
         self.ft.num_flows()
@@ -844,13 +932,8 @@ impl Layer {
     fn complete_eviction(&mut self, entry: SpaceCreated) {
         if let SpaceCreated::Evict { in_key, out_key } = entry {
             self.stats.vals.evictions.incr(1);
-
-            // These two entries share the same `FlowLifetime`, so
-            // we can avoid wasting work by marking all children as
-            // `killed` only for the first entry.
-            self.ft.ft_out.expire(&out_key, true);
-            self.ft.ft_in.expire(&in_key, false);
-
+            self.ft.ft_out.expire(&out_key);
+            self.ft.ft_in.expire(&in_key);
             self.ft.count = self.ft.ft_out.num_flows();
         }
     }
@@ -887,21 +970,21 @@ impl Layer {
         }
 
         // Do we have a FlowTable entry? If so, use it.
-        let flow = *pkt.flow();
-        let action = match self.ft.get_in(&flow) {
+        let flow_before = *pkt.flow();
+        let action = match self.ft.get_in(&flow_before)? {
             EntryState::Dirty(action) => {
                 if let ActionDescEntry::Desc(desc) = action.state()
                     && desc.is_valid()
                 {
                     let desc = Arc::clone(desc);
+                    action.mark_clean();
                     pkt.record_lft(Arc::clone(action) as _);
-                    self.ft.mark_clean(Direction::In, &flow);
                     Some(ActionDescEntry::Desc(desc))
                 } else {
                     // NoOps are included in this case as we can't ask the actor
                     // whether it remains valid: the simplest method to do so is
                     // to rerun lookup.
-                    self.ft.remove_in(&flow);
+                    self.ft.remove_in(&flow_before);
                     None
                 }
             }
@@ -920,7 +1003,6 @@ impl Layer {
 
             Some(ActionDescEntry::Desc(desc)) => {
                 self.stats.vals.in_lft_hit += 1;
-                let flow_before = *pkt.flow();
                 let ht = desc.gen_ht(Direction::In, ameta);
                 pkt.hdr_transform(&ht)?;
                 xforms.hdr.push(ht);
@@ -1181,21 +1263,21 @@ impl Layer {
         }
 
         // Do we have a FlowTable entry? If so, use it.
-        let flow = *pkt.flow();
-        let action = match self.ft.get_out(&flow) {
+        let flow_before = *pkt.flow();
+        let action = match self.ft.get_out(&flow_before)? {
             EntryState::Dirty(action) => {
                 if let ActionDescEntry::Desc(desc) = &action.state().action_desc
                     && desc.is_valid()
                 {
                     let desc = Arc::clone(desc);
+                    action.mark_clean();
                     pkt.record_lft(Arc::clone(action) as _);
-                    self.ft.mark_clean(Direction::Out, &flow);
                     Some(ActionDescEntry::Desc(desc))
                 } else {
                     // NoOps are included in this case as we can't ask the actor
                     // whether it remains valid: the simplest method to do so is
                     // to rerun lookup.
-                    self.ft.remove_out(&flow);
+                    self.ft.remove_out(&flow_before);
                     None
                 }
             }
@@ -1214,7 +1296,6 @@ impl Layer {
 
             Some(ActionDescEntry::Desc(desc)) => {
                 self.stats.vals.out_lft_hit += 1;
-                let flow_before = *pkt.flow();
                 let ht = desc.gen_ht(Direction::Out, ameta);
                 pkt.hdr_transform(&ht)?;
                 xforms.hdr.push(ht);
@@ -1583,7 +1664,7 @@ impl Layer {
 
     /// Set all rules at once without clearing the flow table.
     ///
-    /// See [`FlowTable::mark_dirty`] for the performance and correctness
+    /// See `FlowTable::mark_dirty` for the performance and correctness
     /// implications.
     pub fn set_rules_soft(
         &mut self,
@@ -1609,6 +1690,20 @@ impl Layer {
     pub fn stats_snap(&self) -> LayerStatsSnap {
         self.stats.vals.snapshot()
     }
+
+    /// Test helper for single-threaded execution to verify that all flows
+    /// in the layer are `Ready` or `Dead`, with no leftover holds.
+    ///
+    /// Panics if any flows are `Larval`.
+    #[cfg(any(feature = "test-help", test))]
+    pub fn verify_no_larval(&self) {
+        for (k, v) in self.ft.ft_out.iter() {
+            v.verify_not_larval(self.name(), k, Some(Direction::Out));
+        }
+        for (k, v) in self.ft.ft_in.iter() {
+            v.verify_not_larval(self.name(), k, Some(Direction::In));
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -1628,11 +1723,18 @@ impl From<&RuleTableEntry> for RuleTableEntryDump {
     }
 }
 
+/// A match-action table with extra metadata for DTrace probes.
 #[derive(Debug)]
-pub struct RuleTable {
+struct RuleTable {
     port: Arc<C8Str>,
     layer_c: CString,
     dir: Direction,
+    rules: RuleTableCore,
+}
+
+/// A match-action table.
+#[derive(Debug, Default)]
+struct RuleTableCore {
     rules: Vec<RuleTableEntry>,
     next_id: RuleId,
 }
@@ -1649,31 +1751,21 @@ pub enum RuleRemoveErr {
 }
 
 impl RuleTable {
+    /// Install a new rule into this table.
     fn add(&mut self, rule: Rule<rule::Finalized>) {
-        match self.find_pos(&rule) {
-            RulePlace::End => {
-                let rte =
-                    RuleTableEntry { id: self.next_id, hits: 0.into(), rule };
-                self.rules.push(rte);
-            }
-
-            RulePlace::Insert(idx) => {
-                let rte =
-                    RuleTableEntry { id: self.next_id, hits: 0.into(), rule };
-                self.rules.insert(idx, rte);
-            }
-        }
-        self.next_id += 1;
+        self.rules.add(rule);
     }
 
+    /// Return a serialised snapshot of this table's state.
     fn dump(&self) -> Vec<RuleTableEntryDump> {
         let mut dump = Vec::new();
-        for rte in &self.rules {
+        for rte in self.rules.iter() {
             dump.push(RuleTableEntryDump::from(rte));
         }
         dump
     }
 
+    /// Identify which rule, if any, matches a given packet.
     fn find_match(
         &self,
         ifid: &InnerFlowId,
@@ -1703,64 +1795,36 @@ impl RuleTable {
         None
     }
 
-    // Find the position in which to insert this rule.
-    fn find_pos(&self, rule: &Rule<rule::Finalized>) -> RulePlace {
-        for (i, rte) in self.rules.iter().enumerate() {
-            if rule.priority() < rte.rule.priority() {
-                return RulePlace::Insert(i);
-            }
-
-            // Deny takes precedence at the same priority. If we are
-            // adding a Deny, and one or more Deny entries already
-            // exist, the new rule is added in the front. The same
-            // goes for multiple non-deny entries at the same
-            // priority.
-            if rule.priority() == rte.rule.priority()
-                && (rule.action().is_deny() || !rte.rule.action().is_deny())
-            {
-                return RulePlace::Insert(i);
-            }
-        }
-
-        RulePlace::End
-    }
-
     /// Find the rule and return its id.
     ///
     /// Search for a matching rule that has the same predicates as the
     /// specified rule. If no matching rule is found, then `None` is
     /// returned.
-    pub fn find_rule(&self, query_rule: &Rule<Finalized>) -> Option<RuleId> {
-        self.rules.iter().find(|rte| rte.rule == *query_rule).map(|rte| rte.id)
+    fn find_rule(&self, query_rule: &Rule<Finalized>) -> Option<RuleId> {
+        self.rules.find_rule(query_rule)
     }
 
+    #[cfg(test)]
     fn new(port: Arc<C8Str>, layer: &str, dir: Direction) -> Self {
         Self {
             port,
             layer_c: CString::new(layer).unwrap(),
             dir,
-            rules: vec![],
-            next_id: 0,
+            rules: Default::default(),
         }
     }
 
+    /// Return the number of rules installed in this table.
     fn num_rules(&self) -> usize {
-        self.rules.len()
+        self.rules.num_rules()
     }
 
     // Remove the rule with the given `id`. Otherwise, return not found.
     fn remove(&mut self, id: RuleId) -> Result<()> {
-        for (rule_idx, rte) in self.rules.iter().enumerate() {
-            if id == rte.id {
-                let _ = self.rules.remove(rule_idx);
-                return Ok(());
-            }
-        }
-
-        Err(Error::RuleNotFound { id })
+        self.rules.remove(id)
     }
 
-    pub fn rule_no_match_probe(
+    fn rule_no_match_probe(
         port: &CStr,
         layer: &CStr,
         dir: Direction,
@@ -1828,7 +1892,107 @@ impl RuleTable {
         }
     }
 
-    pub fn set_rules(&mut self, new_rules: Vec<Rule<rule::Finalized>>) {
+    /// Replace all rules in this table with a new set.
+    ///
+    /// These will be sorted into priority order.
+    fn set_rules(&mut self, new_rules: Vec<Rule<rule::Finalized>>) {
+        self.rules.set_rules(new_rules);
+    }
+}
+
+impl RuleTableCore {
+    /// Install a new rule into this table.
+    fn add(&mut self, rule: Rule<rule::Finalized>) {
+        match self.find_pos(&rule) {
+            RulePlace::End => {
+                let rte =
+                    RuleTableEntry { id: self.next_id, hits: 0.into(), rule };
+                self.rules.push(rte);
+            }
+
+            RulePlace::Insert(idx) => {
+                let rte =
+                    RuleTableEntry { id: self.next_id, hits: 0.into(), rule };
+                self.rules.insert(idx, rte);
+            }
+        }
+        self.next_id += 1;
+    }
+
+    /// Find the index that `rule` should be inserted within the table based
+    /// on its priority.
+    fn find_pos(&self, rule: &Rule<rule::Finalized>) -> RulePlace {
+        for (i, rte) in self.rules.iter().enumerate() {
+            if rule.priority() < rte.rule.priority() {
+                return RulePlace::Insert(i);
+            }
+
+            // Deny takes precedence at the same priority. If we are
+            // adding a Deny, and one or more Deny entries already
+            // exist, the new rule is added in the front. The same
+            // goes for multiple non-deny entries at the same
+            // priority.
+            if rule.priority() == rte.rule.priority()
+                && (rule.action().is_deny() || !rte.rule.action().is_deny())
+            {
+                return RulePlace::Insert(i);
+            }
+        }
+
+        RulePlace::End
+    }
+
+    /// Find the rule and return its id.
+    ///
+    /// Search for a matching rule that has the same predicates as the
+    /// specified rule. If no matching rule is found, then `None` is
+    /// returned.
+    fn find_rule(&self, query_rule: &Rule<Finalized>) -> Option<RuleId> {
+        self.rules.iter().find(|rte| rte.rule == *query_rule).map(|rte| rte.id)
+    }
+
+    /// Combine this table with additional DTrace probe helper state,
+    /// provided by a `Layer`.
+    fn into_table(
+        self,
+        port: Arc<C8Str>,
+        layer_name: &'static str,
+        dir: Direction,
+    ) -> RuleTable {
+        RuleTable {
+            port,
+            layer_c: CString::new(layer_name).unwrap(),
+            dir,
+            rules: self,
+        }
+    }
+
+    /// Return an iterator over all rules in the table.
+    fn iter(&self) -> impl ExactSizeIterator<Item = &RuleTableEntry> {
+        self.rules.iter()
+    }
+
+    /// Return the number of rules installed in this table.
+    fn num_rules(&self) -> usize {
+        self.rules.len()
+    }
+
+    // Remove the rule with the given `id`. Otherwise, return not found.
+    fn remove(&mut self, id: RuleId) -> Result<()> {
+        for (rule_idx, rte) in self.rules.iter().enumerate() {
+            if id == rte.id {
+                _ = self.rules.remove(rule_idx);
+                return Ok(());
+            }
+        }
+
+        Err(Error::RuleNotFound { id })
+    }
+
+    /// Replace all rules in this table with a new set.
+    ///
+    /// These will be sorted into priority order.
+    fn set_rules(&mut self, new_rules: Vec<Rule<rule::Finalized>>) {
         self.rules.clear();
         for r in new_rules {
             self.add(r);

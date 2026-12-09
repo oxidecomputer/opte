@@ -130,10 +130,8 @@ cfg_if! {
 pub use dbg_macro as dbg;
 pub use err_macro as err;
 
-use crate::engine::flow_table::FlowTable;
 use crate::engine::packet::InnerFlowId;
 use crate::engine::packet::ParseError;
-use crate::engine::port::UftEntry;
 
 /// The action to take for a single packet, based on the processing of
 /// the [`NetworkImpl::handle_pkt()`] callback.
@@ -186,11 +184,10 @@ pub enum HdlErrAction {
 /// network implementation built atop of OPTE. The network
 /// implementation does this is two ways.
 ///
-/// 1. It provides its own unique stack of [`layer::Layer`]
-///    definitions; each made up of its unique set of [`rule::Rule`] &
-///    [`rule::Action`] pairings. Furthermore, the actions themselves may
-///    be built atop generic OPTE actions or may be provided in whole by
-///    the network implementation.
+/// 1. It provides its own unique stack of layer definitions; each made up
+///    of its unique set of [`rule::Rule`] & [`rule::Action`] pairings.
+///    Furthermore, the actions themselves may be built atop generic OPTE
+///    actions or may be provided in whole by the network implementation.
 ///
 /// 2. It uses this trait to provide hooks into the parsing of packets
 ///    as well as single packet processing (non-flow processing).
@@ -224,11 +221,6 @@ pub trait NetworkImpl {
     /// take in regards to the input packet. That response is dictated
     /// by the [`HdlPktAction`] value.
     ///
-    /// This callback is given access to both the inbound and outbound
-    /// UFT tables. This can be useful for handling certain types of
-    /// traffic, such as ICMP DU, where you may want to match parts of
-    /// the packet body with flow state.
-    ///
     /// # Errors
     ///
     /// As this is a general mechanism, the handler may fail for a
@@ -239,8 +231,6 @@ pub trait NetworkImpl {
         &self,
         dir: Direction,
         pkt: &mut Packet<FullParsed<T>>,
-        uft_in: &FlowTable<UftEntry<InnerFlowId>>,
-        uft_out: &FlowTable<UftEntry<InnerFlowId>>,
     ) -> Result<HdlPktAction, HdlPktError>
     where
         T::Chunk: ByteSliceMut + IntoBufPointer<'a>;
