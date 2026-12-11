@@ -725,8 +725,6 @@ enum FastPathDecisionKind {
     Slow = 3,
 }
 
-type AndFpKind<T> = (T, FastPathDecisionKind);
-
 impl FastPathDecision {
     fn kind(&self) -> FastPathDecisionKind {
         match self {
@@ -1367,10 +1365,7 @@ impl<N: NetworkImpl> Port<N> {
         );
 
         let (res, fpk) =
-            match self.process_impl(dir, pkt, &flow_before, &mut flow_after) {
-                Ok((res, fpk)) => (Ok(res), fpk),
-                Err((e, fpk)) => (Err(e), fpk),
-            };
+            self.process_impl(dir, pkt, &flow_before, &mut flow_after);
 
         match dir {
             Direction::In => self.update_stats_in(&res),
@@ -1397,7 +1392,7 @@ impl<N: NetworkImpl> Port<N> {
         pkt: Packet<LiteParsed<MsgBlkIterMut<'a>, M>>,
         flow_before: &InnerFlowId,
         flow_after: &mut Option<InnerFlowId>,
-    ) -> result::Result<AndFpKind<ProcessResult>, AndFpKind<ProcessError>>
+    ) -> (result::Result<ProcessResult, ProcessError>, FastPathDecisionKind)
     where
         M: LightweightMeta<<MsgBlkIterMut<'a> as Read>::Chunk>,
     {
@@ -1536,7 +1531,7 @@ impl<N: NetworkImpl> Port<N> {
 
         // (1) Execute precompiled, and exit.
         if let FastPathDecision::CompiledUft(entry) = &decision {
-            return Ok((self.fastest_path(pkt, flow_after, entry), kind));
+            return (Ok(self.fastest_path(pkt, flow_after, entry)), kind);
         }
 
         // (2)/(3) Full-fat metadata is required.
@@ -1550,21 +1545,20 @@ impl<N: NetworkImpl> Port<N> {
             })
             .incr(1);
 
-            match self
-                .net
-                .handle_oversize(dir, &mut pkt)
-                .map_err(|e| (e.into(), kind))?
-            {
-                HdlErrAction::ContinueProcessing => {}
-                HdlErrAction::Deny => {
-                    return Ok((
-                        ProcessResult::Drop { reason: DropReason::HandlePkt },
+            match self.net.handle_oversize(dir, &mut pkt) {
+                Ok(HdlErrAction::ContinueProcessing) => {}
+                Ok(HdlErrAction::Deny) => {
+                    return (
+                        Ok(ProcessResult::Drop {
+                            reason: DropReason::HandlePkt,
+                        }),
                         kind,
-                    ));
+                    );
                 }
-                HdlErrAction::Hairpin(msg_blk) => {
-                    return Ok((ProcessResult::Hairpin(msg_blk), kind));
+                Ok(HdlErrAction::Hairpin(msg_blk)) => {
+                    return (Ok(ProcessResult::Hairpin(msg_blk)), kind);
                 }
+                Err(e) => return (Err(e.into()), kind),
             }
         }
 
@@ -1573,12 +1567,10 @@ impl<N: NetworkImpl> Port<N> {
                 // (2) Apply retrieved transform. Reuse cached l4 hash.
                 (FastPathDecision::Uft(entry), _) => {
                     pkt.set_l4_hash(entry.state().l4_hash);
-                    entry
-                        .state()
-                        .xforms
-                        .apply(&mut pkt, dir)
-                        .map_err(|e| (e, kind))?;
-                    Ok(InternalProcessResult::Modified)
+                    match entry.state().xforms.apply(&mut pkt, dir) {
+                        Ok(()) => Ok(InternalProcessResult::Modified),
+                        Err(e) => return (Err(e), kind),
+                    }
                 }
 
                 // (3) Full-table processing for the packet.
@@ -1614,18 +1606,21 @@ impl<N: NetworkImpl> Port<N> {
             }
         }
 
-        res.and_then(|v| match v {
-            InternalProcessResult::Drop { reason } => {
-                Ok(ProcessResult::Drop { reason })
-            }
-            InternalProcessResult::Hairpin(v) => Ok(ProcessResult::Hairpin(v)),
-            InternalProcessResult::Modified => pkt
-                .emit_spec(&ameta)
-                .map_err(|_| ProcessError::BadEmitSpec)
-                .map(ProcessResult::Modified),
-        })
-        .map_err(|e| (e, kind))
-        .map(|v| (v, kind))
+        (
+            res.and_then(|v| match v {
+                InternalProcessResult::Drop { reason } => {
+                    Ok(ProcessResult::Drop { reason })
+                }
+                InternalProcessResult::Hairpin(v) => {
+                    Ok(ProcessResult::Hairpin(v))
+                }
+                InternalProcessResult::Modified => pkt
+                    .emit_spec(&ameta)
+                    .map_err(|_| ProcessError::BadEmitSpec)
+                    .map(ProcessResult::Modified),
+            }),
+            kind,
+        )
     }
 
     /// Advance the TCP state machine associated with a UFT entry.
