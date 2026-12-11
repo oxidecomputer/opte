@@ -547,7 +547,7 @@ impl<Id: FlowId> fmt::Debug for UftState<Id> {
             ready,
         } = self;
 
-        f.debug_struct("UftEntry")
+        f.debug_struct("UftState")
             .field("pair", &"<lock>")
             .field("xforms", xforms)
             .field("l4_hash", l4_hash)
@@ -715,11 +715,17 @@ enum FastPathDecision {
 }
 
 /// The integer discriminant of a [`FastPathDecision`].
+///
+/// These values are consumed by the dtrace scripts in this repository, and
+/// must be kept in sync with `dtrace/common.h`.
+#[derive(Copy, Clone)]
 enum FastPathDecisionKind {
-    CompiledUft = 0,
-    Uft = 1,
-    Slow = 2,
+    CompiledUft = 1,
+    Uft = 2,
+    Slow = 3,
 }
+
+type AndFpKind<T> = (T, FastPathDecisionKind);
 
 impl FastPathDecision {
     fn kind(&self) -> FastPathDecisionKind {
@@ -1363,7 +1369,7 @@ impl<N: NetworkImpl> Port<N> {
         let (res, fpk) =
             match self.process_impl(dir, pkt, &flow_before, &mut flow_after) {
                 Ok((res, fpk)) => (Ok(res), fpk),
-                Err(e) => (Err(e), FastPathDecisionKind::Slow),
+                Err((e, fpk)) => (Err(e), fpk),
             };
 
         match dir {
@@ -1391,7 +1397,7 @@ impl<N: NetworkImpl> Port<N> {
         pkt: Packet<LiteParsed<MsgBlkIterMut<'a>, M>>,
         flow_before: &InnerFlowId,
         flow_after: &mut Option<InnerFlowId>,
-    ) -> result::Result<(ProcessResult, FastPathDecisionKind), ProcessError>
+    ) -> result::Result<AndFpKind<ProcessResult>, AndFpKind<ProcessError>>
     where
         M: LightweightMeta<<MsgBlkIterMut<'a> as Read>::Chunk>,
     {
@@ -1526,15 +1532,16 @@ impl<N: NetworkImpl> Port<N> {
             None => FastPathDecision::Slow,
         };
 
+        let kind = decision.kind();
+
         // (1) Execute precompiled, and exit.
         if let FastPathDecision::CompiledUft(entry) = &decision {
-            return self.fastest_path(pkt, flow_after, entry);
+            return Ok((self.fastest_path(pkt, flow_after, entry), kind));
         }
 
         // (2)/(3) Full-fat metadata is required.
         let mut pkt = pkt.to_full_meta();
         let mut ameta = ActionMeta::new();
-        let kind = decision.kind();
 
         if oversize {
             (match dir {
@@ -1543,7 +1550,11 @@ impl<N: NetworkImpl> Port<N> {
             })
             .incr(1);
 
-            match self.net.handle_oversize(dir, &mut pkt)? {
+            match self
+                .net
+                .handle_oversize(dir, &mut pkt)
+                .map_err(|e| (e.into(), kind))?
+            {
                 HdlErrAction::ContinueProcessing => {}
                 HdlErrAction::Deny => {
                     return Ok((
@@ -1562,7 +1573,11 @@ impl<N: NetworkImpl> Port<N> {
                 // (2) Apply retrieved transform. Reuse cached l4 hash.
                 (FastPathDecision::Uft(entry), _) => {
                     pkt.set_l4_hash(entry.state().l4_hash);
-                    entry.state().xforms.apply(&mut pkt, dir)?;
+                    entry
+                        .state()
+                        .xforms
+                        .apply(&mut pkt, dir)
+                        .map_err(|e| (e, kind))?;
                     Ok(InternalProcessResult::Modified)
                 }
 
@@ -1609,6 +1624,7 @@ impl<N: NetworkImpl> Port<N> {
                 .map_err(|_| ProcessError::BadEmitSpec)
                 .map(ProcessResult::Modified),
         })
+        .map_err(|e| (e, kind))
         .map(|v| (v, kind))
     }
 
@@ -1712,7 +1728,7 @@ impl<N: NetworkImpl> Port<N> {
         mut pkt: Packet<LiteParsed<MsgBlkIterMut<'a>, M>>,
         flow_after: &mut Option<InnerFlowId>,
         entry: &UftEntry,
-    ) -> result::Result<(ProcessResult, FastPathDecisionKind), ProcessError>
+    ) -> ProcessResult
     where
         M: LightweightMeta<<MsgBlkIterMut<'a> as Read>::Chunk>,
     {
@@ -1744,7 +1760,7 @@ impl<N: NetworkImpl> Port<N> {
         };
 
         *flow_after = Some(meta.flow());
-        Ok((ProcessResult::Modified(out), FastPathDecisionKind::CompiledUft))
+        ProcessResult::Modified(out)
     }
 
     /// Remove the rule identified by the `dir`, `layer_name`, `id`
