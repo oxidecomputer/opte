@@ -914,10 +914,7 @@ pub const TUNNEL_ENDPOINT_MAC: [u8; 6] = [0xA8, 0x40, 0x25, 0x77, 0x77, 0x77];
 
 impl Virt2Boundary {
     pub fn new() -> Self {
-        let mut routers = BTreeMap::new();
-        // Start with the default router.
-        routers.insert(None, Arc::new(RouterV2b::new(None)));
-        Virt2Boundary { routers: KRwLock::new(routers) }
+        Virt2Boundary { routers: KRwLock::new(BTreeMap::new()) }
     }
 
     /// Dump every router's mappings.
@@ -959,7 +956,9 @@ impl Virt2Boundary {
         vip: IpCidr,
         tep: I,
     ) -> Option<BTreeSet<TunnelEndpoint>> {
-        self.router(&router)?.remove(vip, tep)
+        let teps = self.router(&router)?.remove(vip, tep);
+        self.prune();
+        teps
     }
 
     /// Resolve a port's router list to the routers' tables, creating
@@ -978,12 +977,27 @@ impl Virt2Boundary {
             .or_insert_with(|| Arc::new(RouterV2b::new(router)))
             .clone()
     }
+
+    /// Remove the tables of routers that are empty and unused.
+    /// This assumes there's only one `Arc<RouterV2b>` that's not in
+    /// `PortRouters`. We check `strong_count` first so `is_empty`'s locks are
+    /// not contended unnecessarily.
+    pub fn prune(&self) {
+        self.routers
+            .write()
+            .retain(|_, rtr| Arc::strong_count(rtr) > 1 || !rtr.is_empty());
+    }
 }
 
 impl PortRouters {
     /// The prioritized list of routers for this port.
     pub fn list(&self) -> RouterList {
         RouterList(self.0.iter().map(|(prio, rtr)| (*prio, rtr.id)).collect())
+    }
+
+    /// Clear the port's list of routers.
+    pub fn clear(&mut self) {
+        self.0.clear();
     }
 
     /// Find the best TEP set for `vip` across the port's routers.
@@ -1057,6 +1071,10 @@ impl RouterV2b {
             .iter()
             .map(|(vip, baddr)| (*vip, baddr.clone()))
             .collect()
+    }
+
+    fn is_empty(&self) -> bool {
+        self.ip4.lock().is_empty() && self.ip6.lock().is_empty()
     }
 
     pub fn get_teps(&self, vip: &IpAddr) -> Option<BTreeSet<TunnelEndpoint>> {
@@ -1474,6 +1492,27 @@ mod tests {
             RouterList::new([(10, None), (20, None)]),
             Err(RouterListError::DuplicateRouter(None))
         );
+    }
+
+    #[test]
+    fn unused_routers_are_removed() {
+        let v2b = Virt2Boundary::new();
+        let with_entry = Some(Uuid::from_u128(1));
+        let assigned = Some(Uuid::from_u128(2));
+        let unused = Some(Uuid::from_u128(3));
+        let list = |id| RouterList::new([(10, id)]).unwrap();
+
+        v2b.set(with_entry, "10.0.0.0/8".parse().unwrap(), [tep(1)]);
+        let _port = v2b.port_routers(list(assigned));
+        v2b.port_routers(list(unused)).clear();
+
+        v2b.prune();
+
+        let routers: BTreeSet<RouterId> =
+            v2b.dump().routers.into_iter().map(|(id, _)| id).collect();
+        // Unused routers should be removed. Having an entry or being assigned
+        // to a port should save it from pruning.
+        assert_eq!(routers, BTreeSet::from([with_entry, assigned]));
     }
 
     #[test]

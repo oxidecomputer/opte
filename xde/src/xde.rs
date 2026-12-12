@@ -1536,6 +1536,10 @@ fn delete_xde(req: &DeleteXdeReq) -> Result<NoResp, OpteError> {
         }
     };
 
+    // Manually drop the routers and prune v2bs.
+    xde.port.read().network().routers.write().clear();
+    state.v2b.prune();
+
     Ok(NoResp::default())
 }
 
@@ -4201,6 +4205,7 @@ fn set_router_list_hdlr(env: &mut IoctlEnvelope) -> Result<NoResp, OpteError> {
         return Ok(NoResp::default());
     }
     *routers.write() = state.v2b.port_routers(req.list);
+    state.v2b.prune();
     // We've changed fundamental assumptions upon which the UFT was built, so
     // we need to clear it.
     match port.clear_uft() {
