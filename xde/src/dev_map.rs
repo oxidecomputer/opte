@@ -53,7 +53,7 @@ type Dev = Arc<XdeDev>;
 /// `XdeDev`s are uniquely keyed on both their name, and their `(Vni, MacAddr)`
 /// pair. The former is used mostly by the control plane, and the latter by the
 /// data plane -- thus, querying by address provides a direct lookup. Any other
-/// lookups (e.g., multicast listeners) should return `FastKey`s or `&[FastKey]`s.
+/// lookups (e.g., multicast listeners) should return `VniMac`s or `&[VniMac]`s.
 ///
 /// Multicast subscriptions in `mcast_groups` are port-local and sled-local:
 /// ports subscribe to underlay IPv6 multicast groups (ff04::/16) to receive
