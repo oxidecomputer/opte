@@ -54,7 +54,7 @@ dyn-clone = "1.0"
 heapless = "0.8"
 ingot = "0.2.2"
 ipnetwork = { version = "0.21", default-features = false }
-itertools = { version = "0.15", default-features = false }
+itertools = { version = "0.16", default-features = false }
 libc = "0.2"
 libnet = { git = "https://github.com/oxidecomputer/netadm-sys", branch = "main" }
 nix = { version = "0.32", features = ["signal", "user"] }
