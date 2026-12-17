@@ -398,10 +398,16 @@ pub fn oxide_net_setup2(
 
     // Add router entry that allows the guest to send to other guests
     // on same subnet.
+    let subnet = match &cfg.ip_cfg {
+        IpCfg::Ipv4(ipv4) => IpCidr::Ip4(ipv4.vpc_subnet),
+        IpCfg::Ipv6(ipv6) => IpCidr::Ip6(ipv6.vpc_subnet),
+        // Preserve the existing dual-stack test setup: its helper route is IPv4.
+        IpCfg::DualStack { ipv4, .. } => IpCidr::Ip4(ipv4.vpc_subnet),
+    };
     router::add_entry(
         &mut port,
-        IpCidr::Ip4(cfg.ipv4().vpc_subnet),
-        RouterTarget::VpcSubnet(IpCidr::Ip4(cfg.ipv4().vpc_subnet)),
+        subnet,
+        RouterTarget::VpcSubnet(subnet),
         RouterClass::System,
     )
     .unwrap();
@@ -409,48 +415,48 @@ pub fn oxide_net_setup2(
     let vps = VpcPortState::new();
     let mut pav = PortAndVps { port, vps, vpc_map, m2p, cfg: converted_cfg };
 
+    let (gateway_in_rules, gateway_out_rules) = match &cfg.ip_cfg {
+        IpCfg::Ipv4(_) => (2, 5),
+        IpCfg::Ipv6(_) => (3, 7),
+        IpCfg::DualStack { .. } => (5, 12),
+    };
     let mut updates = vec![
-        // * Epoch starts at 1, adding router entry bumps it to 2.
+        // Epoch starts at 1; adding the subnet route bumps it to 2.
         "set:epoch=2",
-        // * Allow inbound IPv4 unicast traffic for guest.
-        // * Allow inbound IPv4 multicast traffic for guest.
-        // * Allow inbound IPv6 unicast traffic for guest.
-        // * Allow inbound IPv6 multicast traffic for guest.
-        // * Deny inbound NDP for guest.
-        "set:gateway.rules.in=5",
-        // IPv4
-        // ----
-        //
-        // * ARP Gateway MAC addr
-        // * ICMP Echo Reply for Gateway
-        // * DHCP Discover → Offer hairpin
-        // * DHCP Request → Ack hairpin
-        // * Outbound no-spoof from Guest IP + MAC (allows unicast and multicast)
-        //
-        // IPv6
-        // ----
-        //
-        // * ICMPv6 Echo Reply for Gateway from Guest VPC ULA
-        // * ICMPv6 Echo Reply for Gateway from Guest Link-Local
-        // * NDP RA for Gateway
-        // * NDP NA for Gateway
-        // * DHCPv6
-        // * Deny all other NDP
-        // * Outbound no-spoof from Guest IPv6 + MAC (allows unicast and multicast)
-        "set:gateway.rules.out=12",
+        match gateway_in_rules {
+            2 => "set:gateway.rules.in=2",
+            3 => "set:gateway.rules.in=3",
+            5 => "set:gateway.rules.in=5",
+            _ => unreachable!(),
+        },
+        match gateway_out_rules {
+            5 => "set:gateway.rules.out=5",
+            7 => "set:gateway.rules.out=7",
+            12 => "set:gateway.rules.out=12",
+            _ => unreachable!(),
+        },
         // * Allow all outbound traffic
         "set:firewall.rules.out=0",
-        // * Outbound IPv4 SNAT
-        // * Outbound IPv6 SNAT
         // * Drop uncaught InetGw packets.
-        "set:nat.rules.out=3",
+        "set:nat.rules.out=1",
     ];
 
     [
-        cfg.ipv4().external_ips.ephemeral_ip.is_some(),
-        !cfg.ipv4().external_ips.floating_ips.is_empty(),
-        cfg.ipv6().external_ips.ephemeral_ip.is_some(),
-        !cfg.ipv6().external_ips.floating_ips.is_empty(),
+        cfg.ipv4_cfg().is_some_and(|v| v.external_ips.snat.is_some()),
+        cfg.ipv6_cfg().is_some_and(|v| v.external_ips.snat.is_some()),
+    ]
+    .into_iter()
+    .for_each(|c| {
+        if c {
+            updates.push("incr:nat.rules.out")
+        }
+    });
+
+    [
+        cfg.ipv4_cfg().is_some_and(|v| v.external_ips.ephemeral_ip.is_some()),
+        cfg.ipv4_cfg().is_some_and(|v| !v.external_ips.floating_ips.is_empty()),
+        cfg.ipv6_cfg().is_some_and(|v| v.external_ips.ephemeral_ip.is_some()),
+        cfg.ipv6_cfg().is_some_and(|v| !v.external_ips.floating_ips.is_empty()),
     ]
     .into_iter()
     .for_each(|c| {
