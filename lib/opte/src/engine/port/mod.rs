@@ -1671,14 +1671,12 @@ impl<N: NetworkImpl> Port<N> {
                     Ok(v) => {
                         self.new_uft_kstat(dir, &mut uft);
                         match associate_lfts_upstack(&v, dir, &mut uft) {
-                            Ok(_) => Ok(InternalProcessResult::Modified),
-                            Err(FlowTableAddError::MaxCapacity(_)) => {
+                            Ok(_) | Err(AssociateError::TcpKilled) => {
+                                Ok(InternalProcessResult::Modified)
+                            }
+                            Err(AssociateError::LftChildrenFull) => {
                                 Err(ProcessError::LftChildrenFull)
                             }
-                            Err(_) => unreachable!(
-                                "UFT association can only fail due to \
-                                capacity checks."
-                            ),
                         }
                     }
                     Err(FlowTableAddError::MaxCapacity(limit)) => {
@@ -2734,7 +2732,6 @@ impl<N: NetworkImpl> Port<N> {
 
                 // Found existing TCP flow, or have just created a new one.
                 Ok(TcpMaybeClosed::NewState(_, flow)) => {
-                    // We have a good TCP flow, create a new UFT entry.
                     pkt.record_tcp(flow);
                     Ok(SlowpathResult::Modified { xforms, partner })
                 }
@@ -3312,17 +3309,38 @@ impl<Id: FlowId> TcpFlowEntryStateInner<Id> {
 /// The caller must construct a new TCP flow entry for this packet.
 struct TcpNewFlowNeeded;
 
+/// Errors encountered by [`associate_lfts_upstack`].
+#[derive(Copy, Clone, Debug)]
+enum AssociateError {
+    /// We were unable to establish one or more LFT relationships to
+    /// either the new UFT entry or the TCP entry.
+    LftChildrenFull,
+    /// The TCP state was killed in parallel by another thread, likely
+    /// processing a packet in parallel in the reverse direction.
+    ///
+    /// Affected packets should still be sent -- they have been validated
+    /// at every stage of packet processing, including by the now-dead TCP
+    /// flow.
+    TcpKilled,
+}
+
 /// Install all parent-child links between a UFT entry, the LFT entries which
-/// underpin it, and the TCP flow state entry if present.
+/// underpin it, and the TCP flow state entry if present. For all error cases,
+/// this function removes the newly created UFT entry from the table.
 fn associate_lfts_upstack(
     uft: &Arc<UftEntry>,
     dir: Direction,
-    _table_hold: &mut FlowTable<UftState<InnerFlowId>>,
-) -> core::result::Result<(), FlowTableAddError> {
-    // `_table_hold` exists purely so that we can prove, for `process`, that
-    // a UFT read will *never* see a UFT entry in a larval state.
+    table: &mut FlowTable<UftState<InnerFlowId>>,
+) -> result::Result<(), AssociateError> {
+    // `table` is primarily held so that we can prove, for `process`, that
+    // a UFT read will *never* see a UFT entry in a larval state. It also
+    // allows us to remove the UFT entry if an error occurs herein.
     uft.mark_ready();
-    uft.state().ready.store(true, Ordering::Relaxed);
+
+    // Failures within this function generally imply some kind of leak, as the
+    // children count should be bounded as described below. However, we cannot
+    // bail in the midst of dropping our hold on all entries.
+    let mut out = Ok(());
 
     // The goal here is to provide each LFT hit with three children where
     // possible. These are each UFT entry and, when it exists, the TCP flow
@@ -3343,11 +3361,15 @@ fn associate_lfts_upstack(
     // a consistent state.
     let uft_dyn: Arc<dyn FlowEntryInfo> = Arc::clone(uft) as _;
     for lft in &uft.state().parents {
-        lft.push_child(&uft_dyn)?;
+        out = out.and_then(|_| {
+            lft.push_child(&uft_dyn)
+                .map_err(|_| AssociateError::LftChildrenFull)
+        });
     }
 
-    if let Some(tcp) = uft.state().tcp_flow.as_ref().and_then(Weak::upgrade) {
-        let tcp_dyn: Arc<dyn FlowEntryInfo> = Arc::clone(&tcp) as _;
+    let tcp = uft.state().tcp_flow.as_ref().and_then(Weak::upgrade);
+    if let Some(ref tcp) = tcp {
+        let tcp_dyn: Arc<dyn FlowEntryInfo> = Arc::clone(tcp) as _;
         let mut parents = uft.state().parents.clone();
         let mut inner = tcp.state().inner.lock();
         let new_parent_slot = match dir {
@@ -3361,10 +3383,19 @@ fn associate_lfts_upstack(
             old_lft.remove_child(&tcp_dyn);
         }
         for new_lft in new_parent_slot {
-            new_lft.push_child(&tcp_dyn)?;
+            out = out.and_then(|_| {
+                new_lft
+                    .push_child(&tcp_dyn)
+                    .map_err(|_| AssociateError::LftChildrenFull)
+            });
         }
 
-        tcp.mark_ready();
+        if !tcp.mark_ready() {
+            // RFD 765 §3 (Flow State) asks that we avoid inserting a UFT entry
+            // here, but otherwise the packet is allowed to be admitted because
+            // every operation succeeded at the time.
+            out = out.and(Err(AssociateError::TcpKilled))
+        }
     }
 
     // Now that each LFT has all its parent-child relationships set up,
@@ -3374,7 +3405,15 @@ fn associate_lfts_upstack(
         lft.mark_ready();
     }
 
-    Ok(())
+    // Disarm the `Drop` impl for `UftState` now that we have marked all
+    // entries as being ready.
+    uft.state().ready.store(true, Ordering::Relaxed);
+
+    if out.is_err() {
+        table.remove(uft.id());
+    }
+
+    out
 }
 
 impl core::fmt::Debug for TcpFlowEntryState {
