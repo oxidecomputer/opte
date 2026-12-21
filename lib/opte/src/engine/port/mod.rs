@@ -219,16 +219,35 @@ impl From<HdlPktAction> for ProcessResult {
     }
 }
 
+enum SlowpathResult {
+    Drop { reason: DropReason },
+    Modified { xforms: Transforms, partner: Option<InnerFlowId> },
+    ModifiedNoUft,
+    Hairpin(MsgBlk),
+}
+
 enum InternalProcessResult {
     Drop { reason: DropReason },
     Modified,
     Hairpin(MsgBlk),
 }
 
-impl From<HdlPktAction> for InternalProcessResult {
+impl From<SlowpathResult> for InternalProcessResult {
+    fn from(value: SlowpathResult) -> Self {
+        match value {
+            SlowpathResult::Drop { reason } => Self::Drop { reason },
+            SlowpathResult::Hairpin(m) => Self::Hairpin(m),
+            SlowpathResult::Modified { .. } | SlowpathResult::ModifiedNoUft => {
+                InternalProcessResult::Modified
+            }
+        }
+    }
+}
+
+impl From<HdlPktAction> for SlowpathResult {
     fn from(hpa: HdlPktAction) -> Self {
         match hpa {
-            HdlPktAction::Allow => Self::Modified,
+            HdlPktAction::Allow => Self::ModifiedNoUft,
             HdlPktAction::Deny => Self::Drop { reason: DropReason::HandlePkt },
             HdlPktAction::Hairpin(pkt) => Self::Hairpin(pkt),
         }
@@ -1562,49 +1581,40 @@ impl<N: NetworkImpl> Port<N> {
             }
         }
 
-        let res =
-            match (&decision, dir) {
-                // (2) Apply retrieved transform. Reuse cached l4 hash.
-                (FastPathDecision::Uft(entry), _) => {
-                    pkt.set_l4_hash(entry.state().l4_hash);
-                    match entry.state().xforms.apply(&mut pkt, dir) {
-                        Ok(()) => Ok(InternalProcessResult::Modified),
-                        Err(e) => return (Err(e), kind),
-                    }
-                }
-
-                // (3) Full-table processing for the packet.
-                (FastPathDecision::Slow, Direction::In) => self
-                    .process_in_miss(epoch, &mut pkt, flow_before, &mut ameta),
-                (FastPathDecision::Slow, Direction::Out) => self
-                    .process_out_miss(epoch, &mut pkt, flow_before, &mut ameta),
-
-                (FastPathDecision::CompiledUft(_), _) => unreachable!(),
-            };
-
-        *flow_after = Some(*pkt.flow());
-
-        match res {
-            Ok(InternalProcessResult::Modified) => {}
-            _ => {
-                // If we denied the packet or hit an error, we may still
-                // have generated new LFTs on a slowpath walk. We need to
-                // mark these as having been finalised.
-                //
-                // For packets which have been explicitly dropped, what we
-                // *want* to do here is slightly different. Any LFT entries
-                // which are in a `Larval` state should be explicitly removed
-                // from their table. This gets us a roundabout solution to
-                // #867 -- i.e., firewall-denied packets will _release their
-                // claim on a NAT table entry_. However that requires
-                // intrusive enough changes that it should be its own PR.
-                // The redesign of the locking and use of `Larval` states is
-                // done to allow that soon.
-                for lft in pkt.take_lfts() {
-                    lft.mark_ready();
+        let res = match &decision {
+            // (2) Apply retrieved transform. Reuse cached l4 hash.
+            FastPathDecision::Uft(entry) => {
+                pkt.set_l4_hash(entry.state().l4_hash);
+                match entry.state().xforms.apply(&mut pkt, dir) {
+                    Ok(()) => Ok(InternalProcessResult::Modified),
+                    Err(e) => return (Err(e), kind),
                 }
             }
-        }
+
+            // (3) Full-table processing for the packet.
+            FastPathDecision::Slow => {
+                let slowpath_res = match dir {
+                    Direction::In => {
+                        self.process_in_miss(&mut pkt, flow_before, &mut ameta)
+                    }
+                    Direction::Out => {
+                        self.process_out_miss(&mut pkt, flow_before, &mut ameta)
+                    }
+                };
+
+                self.finalise_slowpath(
+                    slowpath_res,
+                    dir,
+                    &mut pkt,
+                    flow_before,
+                    &mut ameta,
+                )
+            }
+
+            FastPathDecision::CompiledUft(_) => unreachable!(),
+        };
+
+        *flow_after = Some(*pkt.flow());
 
         (
             res.and_then(|v| match v {
@@ -1621,6 +1631,88 @@ impl<N: NetworkImpl> Port<N> {
             }),
             kind,
         )
+    }
+
+    fn finalise_slowpath(
+        &self,
+        res: result::Result<SlowpathResult, ProcessError>,
+        dir: Direction,
+        pkt: &mut Packet<MblkFullParsed>,
+        flow_before: &InnerFlowId,
+        ameta: &mut ActionMeta,
+    ) -> result::Result<InternalProcessResult, ProcessError> {
+        match res {
+            Ok(SlowpathResult::Modified { xforms, partner }) => {
+                let uft = match dir {
+                    Direction::Out => &self.uft_out,
+                    Direction::In => &self.uft_in,
+                };
+
+                let mut flags = TransformFlags::empty();
+                if pkt.checksums_dirty() {
+                    flags |= TransformFlags::CSUM_DIRTY;
+                }
+                if ameta.is_internal_target() {
+                    flags |= TransformFlags::INTERNAL_DESTINATION;
+                }
+
+                let hte = UftState {
+                    pair: KMutex::new(partner),
+                    xforms: xforms.compile(flags),
+                    epoch: self.epoch(),
+                    l4_hash: flow_before.crc32(),
+                    tcp_flow: pkt.weak_tcp(),
+                    parents: pkt.take_lfts(),
+                    ready: false.into(),
+                };
+
+                let mut uft = uft.write();
+                match uft.add(*flow_before, hte) {
+                    Ok(v) => {
+                        self.new_uft_kstat(dir, &mut uft);
+                        match associate_lfts_upstack(&v, dir, &mut uft) {
+                            Ok(_) => Ok(InternalProcessResult::Modified),
+                            Err(FlowTableAddError::MaxCapacity(_)) => {
+                                Err(ProcessError::LftChildrenFull)
+                            }
+                            Err(_) => unreachable!(
+                                "UFT association can only fail due to \
+                                capacity checks."
+                            ),
+                        }
+                    }
+                    Err(FlowTableAddError::MaxCapacity(limit)) => {
+                        Err(ProcessError::FlowTableFull { kind: "UFT", limit })
+                    }
+                    Err(FlowTableAddError::Existing) => {
+                        Err(ProcessError::FlowRace)
+                    }
+                }
+            }
+            Ok(SlowpathResult::ModifiedNoUft) => {
+                pkt.release_flow_state();
+                Ok(InternalProcessResult::Modified)
+            }
+            e => {
+                // If we denied the packet or hit an error, we may still have
+                // generated new LFTs on a slowpath walk. We need to mark these
+                // as having been finalised.
+                //
+                // For packets which have been explicitly dropped, what we
+                // *want* to do here is slightly different. Any LFT entries
+                // which are in a `Larval` state should be explicitly removed
+                // from their table. This gets us a roundabout solution to #867
+                // i.e., firewall-denied packets will _release their claim on a
+                // NAT table entry_. However that requires intrusive enough
+                // changes that it should be its own PR. The redesign of the
+                // locking and use of `Larval` states will allow that soon.
+                //
+                // Once implemented, we would  `pkt.release_flow_state(false)`
+                // or have an explicit `Packet::discard_flow_state`.
+                pkt.release_flow_state();
+                e.map(Into::into)
+            }
+        }
     }
 
     /// Advance the TCP state machine associated with a UFT entry.
@@ -1708,7 +1800,7 @@ impl<N: NetworkImpl> Port<N> {
             };
 
             if let Some(el) = removed_entry {
-                self.uft_tcp_closed(el);
+                self.uft_tcp_closed(&el);
             }
         }
 
@@ -2563,11 +2655,10 @@ impl<N: NetworkImpl> Port<N> {
     /// entry.
     fn process_in_miss(
         &self,
-        epoch: u64,
         pkt: &mut Packet<MblkFullParsed>,
         ufid_in: &InnerFlowId,
         ameta: &mut ActionMeta,
-    ) -> result::Result<InternalProcessResult, ProcessError> {
+    ) -> result::Result<SlowpathResult, ProcessError> {
         use Direction::In;
 
         self.stats.vals.in_uft_miss.incr(1);
@@ -2575,53 +2666,33 @@ impl<N: NetworkImpl> Port<N> {
         let res = self.layers_process(In, pkt, &mut xforms, ameta);
         match res {
             Ok(LayerResult::Allow) => {
-                // If there is no flow ID, then do not create a UFT
-                // entry.
+                // If there is no flow ID, then do not create a UFT entry.
                 if *ufid_in == FLOW_ID_DEFAULT {
-                    return Ok(InternalProcessResult::Modified);
+                    return Ok(SlowpathResult::ModifiedNoUft);
                 }
             }
 
             Ok(LayerResult::Deny { name, reason }) => {
-                return Ok(InternalProcessResult::Drop {
+                return Ok(SlowpathResult::Drop {
                     reason: DropReason::Layer { name, reason },
                 });
             }
 
             Ok(LayerResult::Hairpin(hppkt)) => {
-                return Ok(InternalProcessResult::Hairpin(hppkt));
+                return Ok(SlowpathResult::Hairpin(hppkt));
             }
 
             Ok(LayerResult::HandlePkt) => {
-                return Ok(InternalProcessResult::from(
-                    self.net.handle_pkt(In, pkt)?,
-                ));
+                return Ok(self.net.handle_pkt(In, pkt)?.into());
             }
 
             Err(e) => return Err(ProcessError::Layer(e)),
         }
 
-        let mut flags = TransformFlags::empty();
-        if pkt.checksums_dirty() {
-            flags |= TransformFlags::CSUM_DIRTY;
-        }
-        if ameta.is_internal_target() {
-            flags |= TransformFlags::INTERNAL_DESTINATION;
-        }
-
         pkt.update_checksums();
 
         let ufid_out = pkt.flow().mirror();
-
-        let mut hte = UftState {
-            pair: KMutex::new(Some(ufid_out)),
-            xforms: xforms.compile(flags),
-            epoch,
-            l4_hash: ufid_in.crc32(),
-            tcp_flow: None,
-            parents: pkt.take_lfts(),
-            ready: false.into(),
-        };
+        let partner = Some(ufid_out);
 
         // Keep around the comment on the `None` arm
         #[allow(clippy::single_match)]
@@ -2646,50 +2717,26 @@ impl<N: NetworkImpl> Port<N> {
             _ => {}
         }
 
-        // For inbound traffic the TCP flow table must be
-        // checked _after_ processing take place.
+        // For inbound traffic the TCP flow table must be checked _after_
+        // processing take place.
         if pkt.meta().is_inner_tcp() {
             match self.process_in_tcp(pkt.meta(), ufid_in, pkt.len() as u64) {
                 Ok(TcpMaybeClosed::Closed(removed)) => {
                     if let Some(removed) = removed {
-                        self.uft_tcp_closed(removed);
+                        self.uft_tcp_closed(&removed);
                     }
-                    Ok(InternalProcessResult::Modified)
+                    // We know that `removed` is `Dead`, so don't record it on
+                    // `pkt`. An extra free here isn't fatal like it would be
+                    // on a `Live`/`Larval` flow, but it is better to be
+                    // careful!
+                    Ok(SlowpathResult::ModifiedNoUft)
                 }
 
                 // Found existing TCP flow, or have just created a new one.
                 Ok(TcpMaybeClosed::NewState(_, flow)) => {
                     // We have a good TCP flow, create a new UFT entry.
-                    hte.tcp_flow = Some(Arc::downgrade(&flow));
-
-                    let mut uft_in = self.uft_in.write();
-                    match uft_in.add(*ufid_in, hte) {
-                        Ok(v) => {
-                            self.new_uft_kstat(In, &mut uft_in);
-                            match associate_lfts_upstack(
-                                &v,
-                                Direction::In,
-                                &mut uft_in,
-                            ) {
-                                Ok(_) => Ok(InternalProcessResult::Modified),
-                                Err(FlowTableAddError::MaxCapacity(_)) => {
-                                    Err(ProcessError::LftChildrenFull)
-                                }
-                                Err(_) => unreachable!(
-                                    "UFT association can only fail due to capacity checks."
-                                ),
-                            }
-                        }
-                        Err(FlowTableAddError::MaxCapacity(limit)) => {
-                            Err(ProcessError::FlowTableFull {
-                                kind: "UFT",
-                                limit,
-                            })
-                        }
-                        Err(FlowTableAddError::Existing) => {
-                            Err(ProcessError::FlowRace)
-                        }
-                    }
+                    pkt.record_tcp(flow);
+                    Ok(SlowpathResult::Modified { xforms, partner })
                 }
 
                 // Unlike for existing flows, we don't allow through
@@ -2698,16 +2745,12 @@ impl<N: NetworkImpl> Port<N> {
                 Err(ProcessError::TcpFlow(err)) => {
                     let e = format!("{err}");
                     self.tcp_err_probe(Direction::In, Some(pkt), ufid_in, e);
-                    Ok(InternalProcessResult::Drop {
-                        reason: DropReason::TcpErr,
-                    })
+                    Ok(SlowpathResult::Drop { reason: DropReason::TcpErr })
                 }
                 Err(ProcessError::FlowTableFull { kind, limit }) => {
                     let e = format!("{kind} flow table full ({limit} entries)");
                     self.tcp_err_probe(Direction::In, Some(pkt), ufid_in, e);
-                    Ok(InternalProcessResult::Drop {
-                        reason: DropReason::TcpErr,
-                    })
+                    Ok(SlowpathResult::Drop { reason: DropReason::TcpErr })
                 }
                 res => unreachable!(
                     "Cannot return other errors from \
@@ -2715,26 +2758,7 @@ impl<N: NetworkImpl> Port<N> {
                 ),
             }
         } else {
-            let mut uft_in = self.uft_in.write();
-            match uft_in.add(*ufid_in, hte) {
-                Ok(v) => {
-                    self.new_uft_kstat(In, &mut uft_in);
-                    match associate_lfts_upstack(&v, Direction::In, &mut uft_in)
-                    {
-                        Ok(_) => Ok(InternalProcessResult::Modified),
-                        Err(FlowTableAddError::MaxCapacity(_)) => {
-                            Err(ProcessError::LftChildrenFull)
-                        }
-                        Err(_) => unreachable!(
-                            "UFT association can only fail due to capacity checks."
-                        ),
-                    }
-                }
-                Err(FlowTableAddError::MaxCapacity(limit)) => {
-                    Err(ProcessError::FlowTableFull { kind: "UFT", limit })
-                }
-                Err(FlowTableAddError::Existing) => Err(ProcessError::FlowRace),
-            }
+            Ok(SlowpathResult::Modified { xforms, partner })
         }
     }
 
@@ -2784,11 +2808,10 @@ impl<N: NetworkImpl> Port<N> {
     /// Process an outbound packet which does not have a UFT entry.
     fn process_out_miss(
         &self,
-        epoch: u64,
         pkt: &mut Packet<MblkFullParsed>,
         ufid_out: &InnerFlowId,
         ameta: &mut ActionMeta,
-    ) -> result::Result<InternalProcessResult, ProcessError> {
+    ) -> result::Result<SlowpathResult, ProcessError> {
         use Direction::Out;
 
         self.stats.vals.out_uft_miss.incr(1);
@@ -2796,18 +2819,18 @@ impl<N: NetworkImpl> Port<N> {
 
         // For outbound traffic the TCP flow table must be checked
         // _before_ processing take place.
-        let tcp_flow = if pkt.meta().is_inner_tcp() {
+        if pkt.meta().is_inner_tcp() {
             match self.process_out_tcp(ufid_out, pkt.meta(), pkt.len() as u64) {
                 Ok(TcpMaybeClosed::Closed(removed)) => {
                     tcp_closed = true;
-                    if let Some(removed) = removed {
+                    if let Some(ref removed) = removed {
                         self.uft_tcp_closed(removed);
                     }
-                    None
+                    // See `process_in_miss` for why we don't `record_tcp`.
                 }
 
                 // Continue with processing.
-                Ok(TcpMaybeClosed::NewState(_, flow)) => Some(flow),
+                Ok(TcpMaybeClosed::NewState(_, flow)) => pkt.record_tcp(flow),
 
                 // Unlike for existing flows, we don't allow through
                 // unexpected packets here for now -- the `TcpState` FSM
@@ -2815,21 +2838,21 @@ impl<N: NetworkImpl> Port<N> {
                 Err(ProcessError::TcpFlow(err)) => {
                     let e = format!("{err}");
                     self.tcp_err_probe(Out, Some(pkt), ufid_out, e);
-                    return Ok(InternalProcessResult::Drop {
+                    return Ok(SlowpathResult::Drop {
                         reason: DropReason::TcpErr,
                     });
                 }
                 Err(ProcessError::MissingFlow(flow_id)) => {
                     let e = format!("Missing TCP flow ID: {flow_id}");
                     self.tcp_err_probe(Out, Some(pkt), ufid_out, e);
-                    return Ok(InternalProcessResult::Drop {
+                    return Ok(SlowpathResult::Drop {
                         reason: DropReason::TcpErr,
                     });
                 }
                 Err(ProcessError::FlowTableFull { kind, limit }) => {
                     let e = format!("{kind} flow table full ({limit} entries)");
                     self.tcp_err_probe(Out, Some(pkt), ufid_out, e);
-                    return Ok(InternalProcessResult::Drop {
+                    return Ok(SlowpathResult::Drop {
                         reason: DropReason::TcpErr,
                     });
                 }
@@ -2837,22 +2860,10 @@ impl<N: NetworkImpl> Port<N> {
                     "Cannot return other errors from process_out_tcp, returned: {res:?}"
                 ),
             }
-        } else {
-            None
-        };
+        }
 
         let mut xforms = Transforms::new();
         let res = self.layers_process(Out, pkt, &mut xforms, ameta);
-
-        let tcp_flow_weak = tcp_flow.as_ref().map(Arc::downgrade);
-
-        let mut flags = TransformFlags::empty();
-        if pkt.checksums_dirty() {
-            flags |= TransformFlags::CSUM_DIRTY;
-        }
-        if ameta.is_internal_target() {
-            flags |= TransformFlags::INTERNAL_DESTINATION;
-        }
 
         pkt.update_checksums();
 
@@ -2863,68 +2874,27 @@ impl<N: NetworkImpl> Port<N> {
                 // then we should not create a UFT entry (as there should
                 // be no other packets it could handle).
                 if *ufid_out == FLOW_ID_DEFAULT || tcp_closed {
-                    return Ok(InternalProcessResult::Modified);
+                    return Ok(SlowpathResult::ModifiedNoUft);
                 }
 
-                let hte = UftState {
-                    pair: KMutex::new(None),
-                    xforms: xforms.compile(flags),
-                    epoch,
-                    l4_hash: ufid_out.crc32(),
-                    tcp_flow: tcp_flow_weak,
-                    parents: pkt.take_lfts(),
-                    ready: false.into(),
-                };
-
-                let mut uft_out = self.uft_out.write();
-
-                match uft_out.add(*ufid_out, hte) {
-                    Ok(v) => {
-                        self.new_uft_kstat(Out, &mut uft_out);
-                        match associate_lfts_upstack(
-                            &v,
-                            Direction::Out,
-                            &mut uft_out,
-                        ) {
-                            Ok(_) => Ok(InternalProcessResult::Modified),
-                            Err(FlowTableAddError::MaxCapacity(_)) => {
-                                Err(ProcessError::LftChildrenFull)
-                            }
-                            Err(_) => unreachable!(
-                                "UFT association can only fail due to capacity checks."
-                            ),
-                        }
-                    }
-                    Err(FlowTableAddError::MaxCapacity(limit)) => {
-                        Err(ProcessError::FlowTableFull { kind: "UFT", limit })
-                    }
-                    Err(FlowTableAddError::Existing) => {
-                        Err(ProcessError::FlowRace)
-                    }
-                }
+                Ok(SlowpathResult::Modified { xforms, partner: None })
             }
 
             Ok(LayerResult::Hairpin(hppkt)) => {
-                tcp_flow.inspect(|v| v.mark_ready());
-                Ok(InternalProcessResult::Hairpin(hppkt))
+                Ok(SlowpathResult::Hairpin(hppkt))
             }
 
             Ok(LayerResult::Deny { name, reason }) => {
-                tcp_flow.inspect(|v| v.mark_ready());
-                Ok(InternalProcessResult::Drop {
+                Ok(SlowpathResult::Drop {
                     reason: DropReason::Layer { name, reason },
                 })
             }
 
             Ok(LayerResult::HandlePkt) => {
-                tcp_flow.inspect(|v| v.mark_ready());
-                Ok(InternalProcessResult::from(self.net.handle_pkt(Out, pkt)?))
+                Ok(self.net.handle_pkt(Out, pkt)?.into())
             }
 
-            Err(e) => {
-                tcp_flow.inspect(|v| v.mark_ready());
-                Err(ProcessError::Layer(e))
-            }
+            Err(e) => Err(ProcessError::Layer(e)),
         }
     }
 
@@ -3012,8 +2982,8 @@ impl<N: NetworkImpl> Port<N> {
     /// Remove any UFT entries for flows which are connected to `removed`,
     /// a TCP flow which has been killed.
     ///
-    /// This method must now be called whilst holding *any* table locks.
-    fn uft_tcp_closed(&self, removed: Arc<FlowEntry<TcpFlowEntryState>>) {
+    /// This method must not be called whilst holding *any* table locks.
+    fn uft_tcp_closed(&self, removed: &Arc<FlowEntry<TcpFlowEntryState>>) {
         // Take a copy of what we believe the inbound UFID is. Removal here is
         // best-effort: if the flow ID changes unexpectedly, it will either
         // time out or remove itself when it is reused and sees that it is
@@ -3027,7 +2997,7 @@ impl<N: NetworkImpl> Port<N> {
         if let Some(ufid_in) = ufid_in {
             let mut uft = self.uft_in.write();
             if let Some(found_entry) = uft.get(&ufid_in)
-                && found_entry.state().uses_tcp_flow(&removed)
+                && found_entry.state().uses_tcp_flow(removed)
             {
                 uft.remove(&ufid_in);
                 self.stats.vals.in_uft_flows.set(u64::from(uft.num_flows()));
@@ -3039,7 +3009,7 @@ impl<N: NetworkImpl> Port<N> {
             let ufid_out = removed.id();
             let mut uft = self.uft_out.write();
             if let Some(found_entry) = uft.get(ufid_out)
-                && found_entry.state().uses_tcp_flow(&removed)
+                && found_entry.state().uses_tcp_flow(removed)
             {
                 uft.remove(ufid_out);
                 self.stats.vals.out_uft_flows.set(u64::from(uft.num_flows()));
