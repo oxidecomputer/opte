@@ -639,6 +639,59 @@ pub fn http_syn3(
     ulp_pkt(eth, ip, tcp, &body)
 }
 
+pub fn tcp_rst(
+    eth_src: MacAddr,
+    ip_src: impl Into<IpAddr>,
+    eth_dst: MacAddr,
+    ip_dst: impl Into<IpAddr>,
+    sport: u16,
+    dport: u16,
+) -> MsgBlk {
+    let body = vec![];
+
+    let tcp = Tcp {
+        source: sport,
+        destination: dport,
+        sequence: 2382112979,
+        acknowledgement: 0,
+        flags: IngotTcpFlags::RST,
+        window_size: 64240,
+        ..Default::default()
+    };
+
+    let (ethertype, ip) = match (ip_src.into(), ip_dst.into()) {
+        (IpAddr::Ip4(source), IpAddr::Ip4(destination)) => (
+            Ethertype::IPV4,
+            L3Repr::Ipv4(Ipv4 {
+                total_len: (Ipv4::MINIMUM_LENGTH
+                    + tcp.packet_length()
+                    + body.len()) as u16,
+                identification: 2662,
+                hop_limit: 64,
+                protocol: IngotIpProto::TCP,
+                source,
+                destination,
+                ..Default::default()
+            }),
+        ),
+        (IpAddr::Ip6(source), IpAddr::Ip6(destination)) => (
+            Ethertype::IPV6,
+            L3Repr::Ipv6(Ipv6 {
+                payload_len: (tcp.packet_length() + body.len()) as u16,
+                next_header: IngotIpProto::TCP,
+                hop_limit: 64,
+                source,
+                destination,
+                ..Default::default()
+            }),
+        ),
+        _ => panic!("source and destination must be the same IP version"),
+    };
+
+    let eth = Ethernet { destination: eth_dst, source: eth_src, ethertype };
+    ulp_pkt(eth, ip, tcp, &body)
+}
+
 // Generate a packet representing the SYN+ACK reply to `http_tcp_syn()`,
 // from g1 to g2.
 pub fn http_syn_ack(src: &VpcCfg, dst: &VpcCfg) -> MsgBlk {
