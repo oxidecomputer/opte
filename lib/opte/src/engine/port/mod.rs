@@ -2402,8 +2402,8 @@ impl<N: NetworkImpl> Port<N> {
     /// *If this constraint is violated, this function will panic.*
     ///
     /// # Errors
-    /// * `OpteError::MaxCapacity(_)` if the TCP flows table is full.
-    /// * `ProcessError::TcpFlow(_)` if we do not have a valid transition from
+    /// * `TcpProcessError::TableFull { .. }` if the TCP flows table is full.
+    /// * `TcpProcessError::State(_)` if we do not have a valid transition from
     ///   `Closed` based on the packet state.
     fn create_new_tcp_entry<V: ByteSlice>(
         &self,
@@ -2482,8 +2482,10 @@ impl<N: NetworkImpl> Port<N> {
     /// a hold registered.
     ///
     /// # Errors
-    /// * `ProcessError::Layer(LayerError::EntryTooBusy)` if too many
-    ///   slowpath threads place a hold on the same flow entry.
+    /// * `TcpProcessError::EntryTooBusy` if too many slowpath threads place
+    ///   a hold on the same flow entry.
+    ///
+    /// In addition to the errors described in [`Self::create_new_tcp_entry`].
     fn update_tcp_entry_slowpath<V: ByteSlice>(
         &self,
         tcp: &impl TcpRef<V>,
@@ -2527,18 +2529,14 @@ impl<N: NetworkImpl> Port<N> {
         // (5) - As (2), but we find a match after taking the write lock.
         //       We handle all state as in the successful cases (1)/(3).
         let mut write_lock: Option<KRwLockWriteGuard<FlowTable<_>>> = None;
-        let mut entry = None;
-
         loop {
-            entry = if let Some(v) = entry.take() {
-                // We have upgraded to a write lock, and are starting with
-                // another state that we need to try and use.
-                Some(v)
-            } else {
-                // We're here either at the start of processing, or because
-                // the initial lookup failed. In the former case we will take
-                // a short read lock, and in the latter we will have a write
-                // lock already.
+            let entry = {
+                // We're here either at the start of processing, because the
+                // initial lookup failed, or because we are replaying our state
+                // transition on a flow which was inserted whilst we tried to
+                // remove a dead flow. In the former case we will take a short
+                // read lock, and in the latter two we will have a write lock
+                // already.
                 let read_lock = if write_lock.is_none() {
                     Some(self.tcp_flows.read())
                 } else {
@@ -2609,7 +2607,6 @@ impl<N: NetworkImpl> Port<N> {
                             // entry in the same key slot during our lock
                             // upgrade. Rerun the lookup above to correctly
                             // acquire a hold and handle error cases.
-                            entry = None;
                             continue;
                         }
                         _ => {}
