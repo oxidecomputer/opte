@@ -96,6 +96,7 @@ use smoltcp::wire::NdiscNeighborFlags;
 use smoltcp::wire::NdiscRepr;
 use smoltcp::wire::NdiscRouterFlags;
 use smoltcp::wire::RawHardwareAddress;
+use std::assert_matches;
 use std::collections::BTreeMap;
 use std::prelude::v1::*;
 use std::time::Duration;
@@ -4359,7 +4360,10 @@ fn no_panic_on_flow_table_full() {
     );
     let pkt2 = parse_outbound(&mut pkt2_m, VpcParser {}).unwrap();
     let res2 = g1.port.process(Out, pkt2);
-    assert_drop!(res2, DropReason::TcpErr);
+    assert_matches!(
+        res2,
+        Err(ProcessError::FlowTableFull { kind: "TCP", limit: 1 })
+    );
 }
 
 #[test]
