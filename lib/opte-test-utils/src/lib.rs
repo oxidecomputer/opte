@@ -1183,7 +1183,7 @@ macro_rules! assert_drop {
                 }
             },
 
-            _ => panic!("execpted drop, but got: {:?}", $res),
+            _ => panic!("expected drop, but got: {:?}", $res),
         }
     };
 }

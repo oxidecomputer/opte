@@ -132,7 +132,6 @@ pub enum ProcessError {
     HandlePkt(&'static str),
     HdrTransform(HdrTransformError),
     WriteError(super::packet::WriteError),
-    MissingFlow(InnerFlowId),
     TcpFlow(TcpFlowStateError),
     BadEmitSpec,
     FlowTableFull {
@@ -173,12 +172,30 @@ impl From<HdrTransformError> for ProcessError {
     }
 }
 
-impl From<FlowTableGetError> for ProcessError {
-    fn from(value: FlowTableGetError) -> Self {
+impl From<TcpProcessError> for ProcessError {
+    fn from(value: TcpProcessError) -> Self {
         match value {
-            FlowTableGetError::LivenessFull => {
+            TcpProcessError::State(e) => ProcessError::TcpFlow(e),
+            TcpProcessError::TableFull { limit } => {
+                ProcessError::FlowTableFull { kind: "TCP", limit }
+            }
+            TcpProcessError::EntryTooBusy => {
                 ProcessError::Layer(LayerError::EntryTooBusy)
             }
+        }
+    }
+}
+
+enum TcpProcessError {
+    State(TcpFlowStateError),
+    TableFull { limit: u64 },
+    EntryTooBusy,
+}
+
+impl From<FlowTableGetError> for TcpProcessError {
+    fn from(value: FlowTableGetError) -> Self {
+        match value {
+            FlowTableGetError::LivenessFull => Self::EntryTooBusy,
         }
     }
 }
@@ -2394,7 +2411,7 @@ impl<N: NetworkImpl> Port<N> {
         tcp: &impl TcpRef<V>,
         dir: &TcpDirection,
         pkt_len: u64,
-    ) -> result::Result<TcpMaybeClosed, ProcessError> {
+    ) -> result::Result<TcpMaybeClosed, TcpProcessError> {
         // Create a new entry and find its current state. In
         // this case it should always be `SynSent`, unless we're
         // recovering an `Established` flow.
@@ -2411,7 +2428,7 @@ impl<N: NetworkImpl> Port<N> {
             // We're intentionally not allowing through unexpected segments or
             // new flow conditions: SYN packets will always be accepted in the
             // starting states, and we have valid shortcuts back into `Established`.
-            Err(e) => return Err(ProcessError::TcpFlow(e)),
+            Err(e) => return Err(TcpProcessError::State(e)),
         };
 
         if tcp_state != TcpState::Closed {
@@ -2442,7 +2459,7 @@ impl<N: NetworkImpl> Port<N> {
                     Ok(TcpMaybeClosed::NewState(tcp_state, entry))
                 }
                 Err(FlowTableAddError::MaxCapacity(limit)) => {
-                    Err(ProcessError::FlowTableFull { kind: "TCP", limit })
+                    Err(TcpProcessError::TableFull { limit })
                 }
                 Err(FlowTableAddError::Existing) => {
                     unreachable!(
@@ -2472,7 +2489,7 @@ impl<N: NetworkImpl> Port<N> {
         tcp: &impl TcpRef<V>,
         dir: &TcpDirection,
         pkt_len: u64,
-    ) -> result::Result<TcpMaybeClosed, ProcessError> {
+    ) -> result::Result<TcpMaybeClosed, TcpProcessError> {
         let ufid_out = match dir {
             TcpDirection::In { ufid_out, .. } => *ufid_out,
             TcpDirection::Out { ufid_out } => *ufid_out,
@@ -2589,10 +2606,10 @@ impl<N: NetworkImpl> Port<N> {
                         }
                         Some(e) if !e.is_killed() => {
                             // Someone else has inserted another TCP flow state
-                            // entry in the same key slot during our lock upgrade.
-                            // Retry, updating and binding ourself to this state
-                            // entry instead, if possible.
-                            entry = Some(Arc::clone(e));
+                            // entry in the same key slot during our lock
+                            // upgrade. Rerun the lookup above to correctly
+                            // acquire a hold and handle error cases.
+                            entry = None;
                             continue;
                         }
                         _ => {}
@@ -2626,7 +2643,7 @@ impl<N: NetworkImpl> Port<N> {
         pmeta: &MblkPacketData,
         ufid_in: &InnerFlowId,
         pkt_len: u64,
-    ) -> result::Result<TcpMaybeClosed, ProcessError> {
+    ) -> result::Result<TcpMaybeClosed, TcpProcessError> {
         // All TCP flows are keyed with respect to the outbound Flow
         // ID, therefore we mirror the flow. This value must represent
         // the guest-side of the flow and thus come from the passed-in
@@ -2736,23 +2753,22 @@ impl<N: NetworkImpl> Port<N> {
                     Ok(SlowpathResult::Modified { xforms, partner })
                 }
 
+                // This error implies, for a new flow, that there was no
+                // valid transition from `Closed`.
+                //
                 // Unlike for existing flows, we don't allow through
                 // unexpected packets here for now -- the `TcpState` FSM
-                // already encodes a shortcut from `Closed` to `Established.
-                Err(ProcessError::TcpFlow(err)) => {
+                // already encodes a shortcut from `Closed` to `Established`.
+                Err(TcpProcessError::State(err)) => {
                     let e = format!("{err}");
                     self.tcp_err_probe(Direction::In, Some(pkt), ufid_in, e);
                     Ok(SlowpathResult::Drop { reason: DropReason::TcpErr })
                 }
-                Err(ProcessError::FlowTableFull { kind, limit }) => {
-                    let e = format!("{kind} flow table full ({limit} entries)");
-                    self.tcp_err_probe(Direction::In, Some(pkt), ufid_in, e);
-                    Ok(SlowpathResult::Drop { reason: DropReason::TcpErr })
-                }
-                res => unreachable!(
-                    "Cannot return other errors from \
-                    process_in_tcp, returned: {res:?}"
-                ),
+
+                Err(
+                    e @ TcpProcessError::TableFull { .. }
+                    | e @ TcpProcessError::EntryTooBusy,
+                ) => Err(e.into()),
             }
         } else {
             Ok(SlowpathResult::Modified { xforms, partner })
@@ -2795,7 +2811,7 @@ impl<N: NetworkImpl> Port<N> {
         ufid_out: &InnerFlowId,
         pmeta: &MblkPacketData,
         pkt_len: u64,
-    ) -> result::Result<TcpMaybeClosed, ProcessError> {
+    ) -> result::Result<TcpMaybeClosed, TcpProcessError> {
         let tcp = pmeta.inner_tcp().unwrap();
         let dir = TcpDirection::Out { ufid_out };
 
@@ -2829,33 +2845,24 @@ impl<N: NetworkImpl> Port<N> {
                 // Continue with processing.
                 Ok(TcpMaybeClosed::NewState(_, flow)) => pkt.record_tcp(flow),
 
+                // This error implies, for a new flow, that there was no
+                // valid transition from `Closed`.
+                //
                 // Unlike for existing flows, we don't allow through
                 // unexpected packets here for now -- the `TcpState` FSM
-                // already encodes a shortcut from `Closed` to `Established.
-                Err(ProcessError::TcpFlow(err)) => {
+                // already encodes a shortcut from `Closed` to `Established`.
+                Err(TcpProcessError::State(err)) => {
                     let e = format!("{err}");
                     self.tcp_err_probe(Out, Some(pkt), ufid_out, e);
                     return Ok(SlowpathResult::Drop {
                         reason: DropReason::TcpErr,
                     });
                 }
-                Err(ProcessError::MissingFlow(flow_id)) => {
-                    let e = format!("Missing TCP flow ID: {flow_id}");
-                    self.tcp_err_probe(Out, Some(pkt), ufid_out, e);
-                    return Ok(SlowpathResult::Drop {
-                        reason: DropReason::TcpErr,
-                    });
-                }
-                Err(ProcessError::FlowTableFull { kind, limit }) => {
-                    let e = format!("{kind} flow table full ({limit} entries)");
-                    self.tcp_err_probe(Out, Some(pkt), ufid_out, e);
-                    return Ok(SlowpathResult::Drop {
-                        reason: DropReason::TcpErr,
-                    });
-                }
-                res => unreachable!(
-                    "Cannot return other errors from process_out_tcp, returned: {res:?}"
-                ),
+
+                Err(
+                    e @ TcpProcessError::TableFull { .. }
+                    | e @ TcpProcessError::EntryTooBusy,
+                ) => return Err(e.into()),
             }
         }
 
