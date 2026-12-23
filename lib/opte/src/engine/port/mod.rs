@@ -93,6 +93,7 @@ use core::fmt;
 use core::fmt::Display;
 use core::num::NonZeroU16;
 use core::num::NonZeroU32;
+use core::ops::ControlFlow;
 use core::ops::Deref;
 use core::result;
 use core::sync::atomic::AtomicBool;
@@ -2492,26 +2493,22 @@ impl<N: NetworkImpl> Port<N> {
         dir: &TcpDirection,
         pkt_len: u64,
     ) -> result::Result<TcpMaybeClosed, TcpProcessError> {
-        let ufid_out = match dir {
-            TcpDirection::In { ufid_out, .. } => *ufid_out,
-            TcpDirection::Out { ufid_out } => *ufid_out,
-        };
-
-        // This `loop` deserves some explanation. This *will* terminate in at
-        // most two iterations, but because we have parallel readers/writers
-        // we have a set of operations that need to be possibly retried under
-        // escalating lock levels.
-        //
-        // The goal is to find a TCP entry for ufid_out. If one is present,
-        // move its state forward. If that state is terminal, remove the
-        // entry. If we need to insert a new state, because of an earlier miss
-        // or because the TCP state was advanced back to the beginning, do so.
+        // The goal is to find a TCP entry for `dir.ufid_out()`. If one is
+        // present, move its state forward. If that state is terminal, remove
+        // the entry. If we need to insert a new state, because of an earlier
+        // miss or because the TCP state was advanced back to the beginning,
+        // do so.
         //
         // However! We start with a read lock, because that's the polite thing
         // to do, reply traffic can make good use of it, and the cleanup task
-        // may be able to check whether it *needs* to operate with a read lock
-        // first. This introduces a window where the table state can change
-        // before we complete an upgrade to a write lock.
+        // checks whether it *needs* to operate by itself starting under a read
+        // lock. When we upgrade the lock, this introduces a window where the
+        // table state can change versus what we were operating on. Because we
+        // have these parallel readers/writers, we have a set of operations
+        // that need to be possibly retried under escalating lock levels.
+        //
+        // This *will* terminate in at most two attempts, as no other thread
+        // can interfere if we begin under a write lock.
         //
         // To run through the cases we handle here:
         //
@@ -2529,108 +2526,154 @@ impl<N: NetworkImpl> Port<N> {
         // (5) - As (2), but we find a match after taking the write lock.
         //       We handle all state as in the successful cases (1)/(3).
         let mut write_lock: Option<KRwLockWriteGuard<FlowTable<_>>> = None;
-        loop {
-            let entry = {
-                // We're here either at the start of processing, because the
-                // initial lookup failed, or because we are replaying our state
-                // transition on a flow which was inserted whilst we tried to
-                // remove a dead flow. In the former case we will take a short
-                // read lock, and in the latter two we will have a write lock
-                // already.
-                let read_lock = if write_lock.is_none() {
-                    Some(self.tcp_flows.read())
-                } else {
-                    None
-                };
-
-                let table = match (read_lock.as_ref(), write_lock.as_ref()) {
-                    (Some(v), None) => v.deref(),
-                    (None, Some(v)) => v.deref(),
-                    _ => unreachable!(
-                        "we can only hold either the read or write lock"
-                    ),
-                };
-
-                match table.get_and_hold(ufid_out)? {
-                    Some(v) => {
-                        v.hit();
-                        Some(v.clone())
-                    }
-                    None => {
-                        drop(read_lock);
-
-                        // If we never saw an entry, we need to grab the
-                        // writelock and retry from initial lookup to be
-                        // sure no one beat us to it before we create a
-                        // new one.
-                        if write_lock.is_none() {
-                            write_lock = Some(self.tcp_flows.write());
-                            continue;
-                        }
-
-                        None
-                    }
-                }
-            };
-
-            // If we've found some TCP state, advance its state machine and
-            // see whether it needs to be invalidated from a write lock.
-            if let Some(e) = entry {
-                let next_state = self.update_installed_tcp_state(
-                    e.as_ref(),
-                    tcp,
-                    dir.dir(),
-                    dir.local_flow(),
-                    pkt_len,
-                );
-
-                if e.is_killed() {
-                    // We've moved to `Closed`, or determined that we've
-                    // jumped back to the start of the TCP state machine
-                    // and require a new flow entry. Remove the old entry.
-                    if write_lock.is_none() {
-                        write_lock = Some(self.tcp_flows.write());
-                    }
-                    let table = write_lock.as_mut().expect("just set to Some");
-
-                    match table.get(ufid_out) {
-                        Some(curr_entry) if Arc::ptr_eq(&e, curr_entry) => {
-                            _ = table.remove(ufid_out).unwrap();
-
-                            self.stats
-                                .vals
-                                .tcp_flows
-                                .set(u64::from(table.num_flows()));
-                        }
-                        Some(e) if !e.is_killed() => {
-                            // Someone else has inserted another TCP flow state
-                            // entry in the same key slot during our lock
-                            // upgrade. Rerun the lookup above to correctly
-                            // acquire a hold and handle error cases.
-                            continue;
-                        }
-                        _ => {}
-                    };
-                }
-
-                match next_state {
-                    Err(TcpNewFlowNeeded) => {}
-                    Ok(TcpState::Closed) => {
-                        break Ok(TcpMaybeClosed::Closed(Some(e)));
-                    }
-                    Ok(v) => break Ok(TcpMaybeClosed::NewState(v, e)),
-                }
-            };
-
-            // We need to create new TCP state -- we are guaranteed a write lock
-            // at this point.
-            break self.create_new_tcp_entry(
-                write_lock.as_mut().unwrap(),
+        if let ControlFlow::Break(state) = self
+            .update_tcp_entry_slowpath_attempt(
                 tcp,
                 dir,
                 pkt_len,
-            );
+                &mut write_lock,
+            )?
+        {
+            return Ok(state);
         }
+        write_lock.get_or_insert_with(|| self.tcp_flows.write());
+        self.update_tcp_entry_slowpath_attempt(
+            tcp,
+            dir,
+            pkt_len,
+            &mut write_lock,
+        )
+        .map(|v| v.break_value().expect("must terminate if write_lock is set"))
+    }
+
+    /// Attempt a single iteration of state processing for
+    /// [`Self::update_tcp_entry_slowpath`]. See its inner block comment for
+    /// context on _what_ work is being done here.
+    ///
+    /// Returns `Ok(Break(_))` if the TCP state was advanced/created and we
+    /// successfully completed all associated cleanup/insert operations on
+    /// `self.tcp_flows`.
+    ///
+    /// Returns `Ok(Continue)` if we began with a read lock and need to retry
+    /// the whole update from scratch with a write lock. _This cannot be
+    /// returned if we begin with `write_lock: Some(_)`_.
+    fn update_tcp_entry_slowpath_attempt<'a, V: ByteSlice>(
+        &'a self,
+        tcp: &impl TcpRef<V>,
+        dir: &TcpDirection,
+        pkt_len: u64,
+        write_lock: &mut Option<
+            KRwLockWriteGuard<'a, FlowTable<TcpFlowEntryState>>,
+        >,
+    ) -> result::Result<ControlFlow<TcpMaybeClosed>, TcpProcessError> {
+        let ufid_out = dir.ufid_out();
+
+        let entry = {
+            // We're here either at the start of processing, because the
+            // initial lookup failed, or because we are replaying our state
+            // transition on a flow which was inserted whilst we tried to
+            // remove a dead flow. In the former case we will take a short
+            // read lock, and in the latter two we will have a write lock
+            // already.
+            let read_lock = if write_lock.is_none() {
+                Some(self.tcp_flows.read())
+            } else {
+                None
+            };
+
+            let table = match (read_lock.as_ref(), write_lock.as_ref()) {
+                (Some(v), None) => v.deref(),
+                (None, Some(v)) => v.deref(),
+                _ => unreachable!(
+                    "we can only hold either the read or write lock"
+                ),
+            };
+
+            match table.get_and_hold(ufid_out)? {
+                Some(v) => {
+                    v.hit();
+                    Some(v.clone())
+                }
+                None => {
+                    drop(read_lock);
+
+                    // If we never saw an entry, we need to grab the writelock
+                    // and retry from initial lookup to be sure no one beat us
+                    // to it before we create a new one.
+                    if write_lock.is_none() {
+                        return Ok(ControlFlow::Continue(()));
+                    }
+
+                    None
+                }
+            }
+        };
+
+        // If we've found some TCP state, advance its state machine and see
+        // whether it needs to be invalidated from a write lock.
+        if let Some(e) = entry {
+            let next_state = self.update_installed_tcp_state(
+                e.as_ref(),
+                tcp,
+                dir.dir(),
+                dir.local_flow(),
+                pkt_len,
+            );
+
+            if e.is_killed() {
+                // We've moved to `Closed`, or determined that we've jumped
+                // back to the start of the TCP state machine and require a new
+                // flow entry. Remove the old entry.
+                let table =
+                    write_lock.get_or_insert_with(|| self.tcp_flows.write());
+
+                match table.get(ufid_out) {
+                    Some(curr_entry) if Arc::ptr_eq(&e, curr_entry) => {
+                        _ = table.remove(ufid_out).unwrap();
+
+                        self.stats
+                            .vals
+                            .tcp_flows
+                            .set(u64::from(table.num_flows()));
+                    }
+                    Some(e) if !e.is_killed() => {
+                        // Someone else has inserted another TCP flow state
+                        // entry in the same key slot during our lock upgrade.
+                        // Rerun the lookup above to correctly acquire a hold
+                        // and handle error cases.
+                        return Ok(ControlFlow::Continue(()));
+                    }
+                    _ => {}
+                };
+            }
+
+            match next_state {
+                Err(TcpNewFlowNeeded) => {
+                    debug_assert!(e.is_killed());
+                    debug_assert!(write_lock.is_some());
+                }
+                Ok(TcpState::Closed) => {
+                    return Ok(ControlFlow::Break(TcpMaybeClosed::Closed(
+                        Some(e),
+                    )));
+                }
+                Ok(v) => {
+                    return Ok(ControlFlow::Break(TcpMaybeClosed::NewState(
+                        v, e,
+                    )));
+                }
+            }
+        };
+
+        // We need to create new TCP state -- we are guaranteed a write lock
+        // at this point.
+        self.create_new_tcp_entry(
+            write_lock.as_mut().unwrap(),
+            tcp,
+            dir,
+            pkt_len,
+        )
+        .map(ControlFlow::Break)
     }
 
     // Process the TCP packet for the purposes of connection tracking
@@ -3195,6 +3238,13 @@ impl TcpDirection<'_> {
         match self {
             Self::In { ufid_in, .. } => ufid_in,
             Self::Out { ufid_out } => ufid_out,
+        }
+    }
+
+    fn ufid_out(&self) -> &InnerFlowId {
+        match self {
+            TcpDirection::In { ufid_out, .. } => ufid_out,
+            TcpDirection::Out { ufid_out } => ufid_out,
         }
     }
 }
