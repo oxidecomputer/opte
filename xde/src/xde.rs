@@ -12,7 +12,7 @@
 //!
 //! The XDE driver registers a single minor as a central control device.
 //! Ports are created and administrated through ioctls made on this device,
-//! referencing the target port by name,
+//! referencing the target port by name.
 //!
 //! ## Locking Constraints
 //! Locks in XDE are managed quite delicately, given that we have a central
@@ -55,15 +55,18 @@
 //! structural/administrative changes (port removal/addition, underlay) use a
 //! `TokenLock` to control write access.
 //!
-//! Once we have a port, things become fairly simple. Today, each port has a
-//! central RWLock, as reads/writes are only held for the duration of packet
-//! processing, or as long as is required to insert new rules.
+//! Once we have a port, things become fairly simple. The primary constraint
+//! is that we must drop a `Port`'s outer read-write lock before accessing any
+//! other port (e.g., for multicast or local loopback delivery). Where possible
+//! we aim to minimise the number of times we take and drop any given port lock
+//! when handling packet chains for a single instance or off-sled Tx traffic.
 //!
 //! ### [`DevMap`] views
 //! Ideally, we want the above interactions to have minimal impact on one another
 //! (e.g., insertion of a port should not lock out all use of the datapath).
 //! For this reason, we provide the datapath entrypoints with read-only shared
 //! copies of the central [`DevMap`].
+//!
 //!  * For Rx entrypoints, we allocate a `Vec<KMutex<Arc<DevMap>>>`. Each CPU
 //!    on the system has its own slot within this `Vec`, such that lock
 //!    contention only occurs when a port is being added/removed. The CPU ID is
@@ -72,6 +75,7 @@
 //!    [`deliver_all()`](DevMap::deliver_all)), as all packet deliveries require
 //!    a live `XdeDev`. This prevents port removal from completing while any Rx
 //!    handler is active.
+//!
 //!  * For Tx entrypoints, each `XdeDev` holds a per-port `KRwLock<Arc<DevMap>>`.
 //!    - Unicast to remote host: No `DevMap` needed, packets go directly to
 //!      underlay.
@@ -113,31 +117,45 @@
 //! the guest). Thus, we *must* drop the read lock before delivering any
 //! hairpin packets.
 //!
-//! Note:
-//!  - We cannot afford to take the management lock ([`TokenLock`]) during any
-//!    dataplane operation. If a dataplane path ever needs to consult the
-//!    central source of truth directly, the minimally acceptable pattern is a
-//!    read of `state.devs.read()` (never the management token itself). In
-//!    practice, to further reduce contention on reader counters we avoid even
-//!    this by using per-CPU cached `Arc<DevMap>` snapshots for Rx and per-port
-//!    `Arc<DevMap>` snapshots for Tx. Both are updated by `refresh_maps()`
-//!    whenever the canonical map changes.
-//!  - Multicast forwarding state (`mcast_fwd`) follows the same model: a copy
-//!    is kept per-port, updated by `refresh_maps()` whenever the canonical
-//!    forwarding table changes.
+//! Note that we *cannot afford to take the management lock ([`TokenLock`])
+//! during any dataplane operation*. If a dataplane path ever needs to consult
+//! the central source of truth directly (for unicast/multicast delivery to
+//! other ports), the minimally acceptable pattern is a read of
+//! `state.devs.read()`, and we prefer the per-CPU or per `XdeDev` cached
+//! `DevMaps` and multicast state where possible. See the below section on
+//! `TokenLock` for how these are maintained.
+//!
+//! ### Lock Ordering
+//! The below locking order covers all possible interactions with xde.
+//! We expect to lock at most one of each class of resource at a time, e.g.,
+//! we operate on one forwarding state copy in an `UnderlayDev`, or only a
+//! single `XdeDev` at a time.
+//!
+//! ```text
+//! XdeState::management_lock ->
+//! XdeMgmt::devs/XdeState::devs -> XdeMgmt::mcast_fwd ->
+//! UnderlayDev::ports_map[i].devs ->
+//! XdeDev::port_map -> XdeDev::mcast_fwd ->
+//! XdeDev::port ->
+//! XdeDev::port_igw_map
+//! ```
+//!
+//! Ioctl operations typically start from the locks in `XdeState`. Periodic
+//! tasks come in at `XdeState::devs`. The receive path comes in at the
+//! `UnderlayDev` level, and the transmit path begins at `XdeDev`-level locks.
 //!
 //! ### Multicast directions
 //! The multicast state stores, and the identity/membership split between
-//! them, are described in detail in the [`overlay`] module docs. XDE implements
-//! both directions over that state. In the Rx path, described above, an
-//! encapsulated packet addressed to an admin-local underlay group, whether
-//! sent by a guest on another sled or from outside the rack, is fanned out
-//! to the ports on this sled that subscribed to it. Each copy goes through
+//! them, are described in detail in the [`overlay`] module docs. XDE
+//! implements both directions over that state. In the Rx path, described
+//! above, an encapsulated packet addressed to an admin-local underlay group,
+//! whether sent by a guest on another sled or from outside the rack, is fanned
+//! out to the ports on this sled that subscribed to it. Each copy goes through
 //! that member's source filter before the port's inbound processing
-//! decapsulates it. For the other
-//! direction, the per-port `mcast_fwd` state and Tx fan-out serve
-//! guest-originated sends, which resolve the group through the M2P table
-//! during encapsulation, before XDE's multicast forwarding stage.
+//! decapsulates it. For the other direction, the per-port `mcast_fwd` state
+//! and Tx fan-out serve guest-originated sends, which resolve the group
+//! through the M2P table during encapsulation, before XDE's multicast
+//! forwarding stage.
 //!
 //! ### [`TokenLock`] and [`DevMap`] updates
 //! The `TokenLock` primitive provides us with logical mutual exclusion around
@@ -3029,22 +3047,38 @@ unsafe extern "C" fn xde_mc_tx(
 
     let mut tx_postbox = TxPostbox::new();
 
-    // We don't need to read-lock port_map or mcast_fwd unless we actually need them.
-    // Locks are acquired lazily on first use and then held for the duration of
-    // packet processing. This prevents port removal from completing while any Tx
-    // handler holds references (management operations block on the write lock).
+    // We don't need to read-lock port_map or mcast_fwd unless we actually
+    // need them. Locks are acquired lazily on first use and then held for the
+    // duration of packet processing. This prevents port removal from
+    // completing while any Tx handler holds references (management operations
+    // block on the write lock).
+    //
+    // Note that `port` is always dropped before we take and update `port_map` or
+    // `mcast_fwd`. This upholds the lock ordering in the theory statement (i.e.,
+    // `XdeDev::port_map -> XdeDev::mcast_fwd -> XdeDev::port`).
     let mut port_map = None;
     let mut mcast_fwd = None;
+    let mut port = Some(src_dev.port.read());
 
     while let Some(pkt) = chain.pop_front() {
         xde_mc_tx_one(
             src_dev,
+            &mut port,
             pkt,
             &mut tx_postbox,
             &mut port_map,
             &mut mcast_fwd,
         );
+
+        // Local loopback and multicast Tx will cause us to drop the lock.
+        // `xde_mc_tx_one` requires that a readlock on the port is
+        // held on entry.
+        if port.is_none() && !chain.is_empty() {
+            port = Some(src_dev.port.read());
+        }
     }
+
+    drop(port);
 
     let (mut local_pkts, [u1_pkts, u2_pkts]) = tx_postbox.deconstruct();
 
@@ -3080,14 +3114,22 @@ unsafe extern "C" fn xde_mc_tx(
 
 #[cfg_attr(feature = "profiling", inline(never), unsafe(no_mangle))]
 #[cfg_attr(not(feature = "profiling"), inline)]
-fn xde_mc_tx_one<'a>(
+fn xde_mc_tx_one<'a, 'b>(
     src_dev: &'a XdeDev,
+    port_lock: &mut Option<KRwLockReadGuard<'b, Port<VpcNetwork>>>,
     mut pkt: MsgBlk,
     postbox: &mut TxPostbox,
-    port_map: &mut Option<KRwLockReadGuard<'a, Arc<DevMap>>>,
-    mcast_fwd: &mut Option<KRwLockReadGuard<'a, Arc<McastForwardingTable>>>,
-) {
-    let port = src_dev.port.read();
+    port_map: &mut Option<KRwLockReadGuard<'b, Arc<DevMap>>>,
+    mcast_fwd: &mut Option<KRwLockReadGuard<'b, Arc<McastForwardingTable>>>,
+) where
+    'a: 'b,
+{
+    // A caller *must* provide a held lock on the port from `src_dev`.
+    // The use of an `Option` type here is done solely to allow us to
+    // relinquish the lock for loopback and multicast delivery, which
+    // necessarily lock one or more *other* ports.
+    let port = port_lock.as_ref().unwrap();
+
     let parser = port.network().parser();
     let mblk_addr = pkt.mblk_addr();
     let offload_req = pkt.offload_flags();
@@ -3147,8 +3189,6 @@ fn xde_mc_tx_one<'a>(
     // action was taken.
     let res = port.process(Direction::Out, parsed_pkt);
 
-    drop(port);
-
     match res {
         Ok(ProcessResult::Modified(emit_spec)) => {
             // If the outer IPv6 destination is the same as the
@@ -3205,6 +3245,11 @@ fn xde_mc_tx_one<'a>(
                     // We have found a matching Port on this host; "loop back"
                     // the packet into the inbound processing path of the
                     // destination Port.
+                    //
+                    // Because this requires locking another port, we need to
+                    // drop our own port lock temporarily.
+                    *port_lock = None;
+
                     if let Some(hp) =
                         guest_loopback(src_dev, dst_dev, key, out_pkt, postbox)
                     {
@@ -3249,6 +3294,10 @@ fn xde_mc_tx_one<'a>(
             // destination. For multicast, OPTE should have set it to an
             // ff0x:: address (via M2P table).
             if ip6_dst.is_multicast() {
+                // As in the loopback case (and multicast rx), we cannot hold
+                // our own port lock since we will deliver to other ports.
+                *port_lock = None;
+
                 // This is a multicast packet, so we determine the inner
                 // source and destination from the packet contents or use a fallback
                 let Some(inner_src) = inner_src_ip else {
@@ -3634,15 +3683,26 @@ unsafe extern "C" fn xde_rx(
     let devmap = stream.ports_map[cpu_index].devs.lock();
     let mut postbox = Postbox::new();
 
+    // When we have a run of unicast packets bound for the same port, we can
+    // hold one read-lock on the OPTE port for all such consecutive packets
+    // rather than dropping and reacquiring it per packet.
+    let mut curr_port = None;
+
     while let Some(pkt) = chain.pop_front() {
-        if let Some(pkt) =
-            xde_rx_one(&stream.stream, pkt, &devmap, &mut postbox)
-        {
+        if let Some(pkt) = xde_rx_one(
+            &stream.stream,
+            pkt,
+            &devmap,
+            &mut postbox,
+            &mut curr_port,
+        ) {
             count += 1;
             len += pkt.byte_len();
             out_chain.append(pkt);
         }
     }
+
+    drop(curr_port);
 
     devmap.deliver_all(postbox);
 
@@ -3685,12 +3745,19 @@ unsafe extern "C" fn xde_rx(
 /// accordingly.
 #[cfg_attr(feature = "profiling", inline(never), unsafe(no_mangle))]
 #[cfg_attr(not(feature = "profiling"), inline)]
-fn xde_rx_one(
+fn xde_rx_one<'a, 'b>(
     stream: &DlsStream,
     mut pkt: MsgBlk,
-    devs: &DevMap,
+    devs: &'a DevMap,
     postbox: &mut Postbox,
-) -> Option<MsgBlk> {
+    curr_port: &mut Option<(
+        &'b XdeDev,
+        KRwLockReadGuard<'b, Port<VpcNetwork>>,
+    )>,
+) -> Option<MsgBlk>
+where
+    'a: 'b,
+{
     let mblk_addr = pkt.mblk_addr();
 
     // We must first parse the packet in order to determine where it
@@ -3758,6 +3825,10 @@ fn xde_rx_one(
             return None;
         }
 
+        // Discard any unicast delivery state, since it's possible that we
+        // could attempt delivery to the held port and need to read-lock it.
+        *curr_port = None;
+
         let pullup_len = (
             &meta.outer_eth,
             &meta.outer_v6,
@@ -3821,15 +3892,29 @@ fn xde_rx_one(
     let ether_dst = meta.inner_eth.destination();
 
     let port_key = VniMac::new(vni, ether_dst);
-    let Some(dev) = devs.get_by_key(port_key) else {
-        // TODO add SDT probe
-        // TODO add stat
-        opte::engine::dbg!(
-            "[encap] no device found for vni: {} mac: {}",
-            vni,
-            ether_dst
-        );
-        return Some(pkt);
+    let (dev, port) = if let Some(curr) = curr_port.as_ref()
+        && curr.0.postbox_key == port_key
+    {
+        (curr.0, &curr.1)
+    } else {
+        match devs.get_by_key(port_key) {
+            Some(dev) => {
+                *curr_port = Some((dev, dev.port.read()));
+
+                let out = curr_port.as_ref().unwrap();
+                (out.0, &out.1)
+            }
+            None => {
+                // TODO add SDT probe
+                // TODO add stat
+                opte::engine::dbg!(
+                    "[encap] no device found for vni: {} mac: {}",
+                    vni,
+                    ether_dst
+                );
+                return Some(pkt);
+            }
+        }
     };
 
     // Large TCP frames include their MSS in-band, as recipients can require
@@ -3872,8 +3957,6 @@ fn xde_rx_one(
             parsed_pkt.request_offload(MblkOffloadFlags::HW_LSO, mss.get());
         }
     }
-
-    let port = dev.port.read();
 
     let res = port.process(Direction::In, parsed_pkt);
 
