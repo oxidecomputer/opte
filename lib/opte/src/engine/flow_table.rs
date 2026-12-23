@@ -193,7 +193,9 @@ pub(super) trait FlowEntryInfo: fmt::Debug + Send + Sync {
 
     /// Mark this flow entry as having completed slowpath processing, removing
     /// the existing hold and transitioning its state to `Ready`.
-    fn mark_ready(&self);
+    ///
+    /// Returns whether this flow entry is still live.
+    fn mark_ready(&self) -> bool;
 }
 
 impl<S: FlowState> FlowEntryInfo for FlowEntry<S> {
@@ -291,13 +293,19 @@ impl<S: FlowState> FlowEntryInfo for FlowEntry<S> {
         }
     }
 
-    fn mark_ready(&self) {
-        self.lifetime.state.update(Ordering::Relaxed, Ordering::Relaxed, |v| {
-            let curr = Liveness::from_trusted(v);
-            u8::from(curr.transition_to_ready().expect(
+    fn mark_ready(&self) -> bool {
+        let new_state = self.lifetime.state.update(
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+            |v| {
+                let curr = Liveness::from_trusted(v);
+                u8::from(curr.transition_to_ready().expect(
                 "every increment should correspond to exactly one decrement",
             ))
-        });
+            },
+        );
+
+        !Liveness::from_trusted(new_state).is_dead()
     }
 }
 
@@ -406,7 +414,9 @@ impl<S: FlowState> FlowTable<S> {
         flow_id: InnerFlowId,
         state: S,
     ) -> Result<Arc<FlowEntry<S>>, FlowTableAddError> {
-        self.add(flow_id, state).inspect(|v| v.mark_ready())
+        self.add(flow_id, state).inspect(|v| {
+            v.mark_ready();
+        })
     }
 
     /// Add a new entry to the flow table while eliding the capacity check.
