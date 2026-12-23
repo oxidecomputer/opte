@@ -96,6 +96,7 @@ use smoltcp::wire::NdiscNeighborFlags;
 use smoltcp::wire::NdiscRepr;
 use smoltcp::wire::NdiscRouterFlags;
 use smoltcp::wire::RawHardwareAddress;
+use std::assert_matches;
 use std::collections::BTreeMap;
 use std::prelude::v1::*;
 use std::time::Duration;
@@ -3829,6 +3830,80 @@ fn tcp_invalidation_does_not_block_connection() {
 }
 
 #[test]
+fn tcp_reset_creates_no_tcp_uft_entries() {
+    let g1_cfg = g1_cfg();
+    let mut g1 = oxide_net_setup("g1_port", &g1_cfg, None, None);
+    g1.port.start();
+    set!(g1, "port_state=running");
+
+    let g1_phys = TestIpPhys {
+        ip: g1_cfg.phys_ip,
+        mac: g1_cfg.guest_mac,
+        vni: g1_cfg.vni,
+    };
+
+    // Allow incoming TCP connection on g1 from anyone.
+    let rule = "dir=in action=allow priority=10 protocol=TCP";
+    let req = AddFwRuleReq {
+        port_name: g1.port.name().to_string(),
+        rule: rule.parse().unwrap(),
+    };
+    firewall::add_fw_rule(&mut g1.port, &req).unwrap();
+    incr!(g1, ["epoch", "firewall.rules.in"]);
+
+    let cidr = g1_cfg.ipv4().vpc_subnet.into();
+    router::add_entry(
+        &mut g1.port,
+        cidr,
+        RouterTarget::VpcSubnet(cidr),
+        RouterClass::System,
+    )
+    .unwrap();
+    incr!(g1, ["epoch", "router.rules.out"]);
+
+    // Suppose there is another port (same non-attached subnet) on G1's node.
+    let partner_ip: Ipv4Addr = "172.30.0.6".parse().unwrap();
+    g1.vpc_map.add(partner_ip.into(), g1_cfg.phys_addr());
+
+    let mut in_rst_m = tcp_rst(
+        g1_cfg.gateway_mac,
+        partner_ip,
+        g1_cfg.guest_mac,
+        g1_cfg.ipv4().private_ip,
+        12345,
+        80,
+    );
+    in_rst_m = encap(in_rst_m, g1_phys, g1_phys);
+    let in_rst = parse_inbound(&mut in_rst_m, VpcParser {}).unwrap();
+    let flow = in_rst.flow().mirror();
+    let res = g1.port.process(In, in_rst);
+    expect_modified!(res, in_rst_m);
+    incr!(
+        g1,
+        [
+            "firewall.flows.out, firewall.flows.in",
+            "stats.port.in_modified, stats.port.in_uft_miss",
+        ]
+    );
+    assert_eq!(None, g1.port.tcp_state(&flow));
+
+    let mut out_rst_m = tcp_rst(
+        g1_cfg.guest_mac,
+        g1_cfg.ipv4().private_ip,
+        g1_cfg.gateway_mac,
+        partner_ip,
+        80,
+        12345,
+    );
+    let out_rst = parse_outbound(&mut out_rst_m, VpcParser {}).unwrap();
+    let flow = out_rst.flow();
+    let res = g1.port.process(Out, out_rst);
+    expect_modified!(res, out_rst_m);
+    incr!(g1, ["stats.port.out_modified, stats.port.out_uft_miss"]);
+    assert_eq!(None, g1.port.tcp_state(&flow));
+}
+
+#[test]
 fn ephemeral_ip_preferred_over_snat_outbound() {
     let ip_cfg = IpCfg::DualStack {
         ipv4: Ipv4Cfg {
@@ -4285,7 +4360,10 @@ fn no_panic_on_flow_table_full() {
     );
     let pkt2 = parse_outbound(&mut pkt2_m, VpcParser {}).unwrap();
     let res2 = g1.port.process(Out, pkt2);
-    assert_drop!(res2, DropReason::TcpErr);
+    assert_matches!(
+        res2,
+        Err(ProcessError::FlowTableFull { kind: "TCP", limit: 1 })
+    );
 }
 
 #[test]

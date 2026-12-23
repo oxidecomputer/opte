@@ -46,11 +46,14 @@ use crate::ddi::mblk::MsgBlk;
 use crate::ddi::mblk::MsgBlkIterMut;
 use crate::ddi::mblk::MsgBlkNode;
 use crate::ddi::mblk::request_mblk_offload;
+use crate::engine::flow_table::FlowEntry;
 use crate::engine::flow_table::FlowEntryInfo;
 use crate::engine::geneve::GeneveMeta;
+use crate::engine::port::TcpFlowEntryState;
 use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::sync::Arc;
+use alloc::sync::Weak;
 use alloc::vec::Vec;
 use core::cell::Cell;
 use core::ffi::CStr;
@@ -792,6 +795,7 @@ where
                 len,
                 inner_csum_dirty: false,
                 lfts: vec![],
+                tcp: None,
             },
         }
     }
@@ -1293,8 +1297,38 @@ impl<T: Read + Pullup> Packet<FullParsed<T>> {
         self.state.lfts.push(lft);
     }
 
+    pub(super) fn record_tcp(
+        &mut self,
+        tcp: Arc<FlowEntry<TcpFlowEntryState>>,
+    ) {
+        if let Some(old) = self.state.tcp.replace(tcp) {
+            old.mark_ready();
+        }
+    }
+
+    /// Release one hold on all attached LFT state and TCP state and move them
+    /// to a non-`Larval` state.
+    ///
+    /// This function is to be used as the last step in the lifecycle of any
+    /// packet which *did not* create a UFT entry, as opposed to
+    /// `port::associate_lfts_upstack`.
+    pub(super) fn release_flow_state(&mut self) {
+        if let Some(tcp) = self.state.tcp.take() {
+            tcp.mark_ready();
+        }
+        for lft in self.take_lfts() {
+            lft.mark_ready();
+        }
+    }
+
     pub(super) fn take_lfts(&mut self) -> Vec<Arc<dyn FlowEntryInfo>> {
         core::mem::take(&mut self.state.lfts)
+    }
+
+    pub(super) fn weak_tcp(
+        &mut self,
+    ) -> Option<Weak<FlowEntry<TcpFlowEntryState>>> {
+        self.state.tcp.as_ref().map(Arc::downgrade)
     }
 }
 
@@ -1316,7 +1350,7 @@ pub struct FullParsed<T: Read + Pullup> {
     base_ptr: NonNull<mblk_t>,
     /// Access to parsed packet headers and the packet body.
     meta: Box<PacketData<T>>,
-    /// Current Flow ID of this packet, accountgin for any applied
+    /// Current Flow ID of this packet, accounting for any applied
     /// transforms.
     flow: InnerFlowId,
 
@@ -1347,6 +1381,12 @@ pub struct FullParsed<T: Read + Pullup> {
     /// The set of all LFTs created or used by this packet as it
     /// traverses the slow path.
     lfts: Vec<Arc<dyn FlowEntryInfo>>,
+    /// The TCP flow associated with this packet, if known.
+    ///
+    /// Note that this should not be used within flow table processing -- TCP
+    /// flow state is only known once the guest-side packet flow key is known.
+    /// Only outbound packets have this information during layer processing.
+    tcp: Option<Arc<FlowEntry<TcpFlowEntryState>>>,
 }
 
 /// Minimum-size zerocopy view onto a parsed packet, sufficient for fast
