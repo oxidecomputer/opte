@@ -187,6 +187,49 @@ fn port_transition_running() {
     );
 }
 
+// Verify that a dual-stack port can start without any external IP bindings.
+#[test]
+fn port_starts_without_external_ips() {
+    let mut cfg = g1_cfg();
+    let IpCfg::DualStack { ref mut ipv4, ref mut ipv6 } = cfg.ip_cfg else {
+        panic!("g1_cfg must be dual-stack");
+    };
+    ipv4.external_ips = ExternalIpCfg::default();
+    ipv6.external_ips = ExternalIpCfg::default();
+
+    let mut port = oxide_net_setup("no_external_ips", &cfg, None, None);
+    port.port.start();
+    set!(port, "port_state=running");
+}
+
+#[test]
+fn ipv4_port_starts_without_external_ips() {
+    let mut cfg = g1_cfg();
+    let IpCfg::DualStack { mut ipv4, .. } = cfg.ip_cfg else {
+        panic!("g1_cfg must be dual-stack");
+    };
+    ipv4.external_ips = ExternalIpCfg::default();
+    cfg.ip_cfg = IpCfg::Ipv4(ipv4);
+
+    let mut port = oxide_net_setup("ipv4_no_external_ips", &cfg, None, None);
+    port.port.start();
+    set!(port, "port_state=running");
+}
+
+#[test]
+fn ipv6_port_starts_without_external_ips() {
+    let mut cfg = g1_cfg();
+    let IpCfg::DualStack { mut ipv6, .. } = cfg.ip_cfg else {
+        panic!("g1_cfg must be dual-stack");
+    };
+    ipv6.external_ips = ExternalIpCfg::default();
+    cfg.ip_cfg = IpCfg::Ipv6(ipv6);
+
+    let mut port = oxide_net_setup("ipv6_no_external_ips", &cfg, None, None);
+    port.port.start();
+    set!(port, "port_state=running");
+}
+
 // Verify a Port reset transitions it to the Ready state and clears
 // all flow state.
 #[test]
@@ -1534,6 +1577,35 @@ fn external_ip_reconfigurable() {
         &[new_v4],
         &[new_v6],
     );
+}
+
+#[test]
+fn external_ips_can_be_cleared() {
+    let (mut g1, g1_cfg, _ext_v4, _ext_v6) = multi_external_ip_setup(1, true);
+    assert!(g1_cfg.ipv4_cfg().unwrap().external_ips.snat.is_some());
+    assert!(g1_cfg.ipv6_cfg().unwrap().external_ips.snat.is_some());
+
+    let req = oxide_vpc::api::SetExternalIpsReq {
+        port_name: g1.port.name().to_string(),
+        external_ips_v4: Some(ExternalIpCfg::default()),
+        external_ips_v6: Some(ExternalIpCfg::default()),
+        inet_gw_map: None,
+    };
+
+    nat::set_external_ips(&mut g1.port, req).unwrap();
+
+    // Each IP family loses its SNAT, ephemeral, and floating-IP NAT rules.
+    update!(g1, ["incr:epoch", "set:nat.rules.in=0, nat.rules.out=1"]);
+
+    let ipv4_external_ips = g1.cfg.ipv4_cfg().unwrap().external_ips.load();
+    assert!(ipv4_external_ips.snat.is_none());
+    assert!(ipv4_external_ips.ephemeral_ip.is_none());
+    assert!(ipv4_external_ips.floating_ips.is_empty());
+
+    let ipv6_external_ips = g1.cfg.ipv6_cfg().unwrap().external_ips.load();
+    assert!(ipv6_external_ips.snat.is_none());
+    assert!(ipv6_external_ips.ephemeral_ip.is_none());
+    assert!(ipv6_external_ips.floating_ips.is_empty());
 }
 
 #[derive(Debug)]
