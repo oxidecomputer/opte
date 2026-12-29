@@ -413,6 +413,9 @@ pub struct DhcpAction {
     /// action supports only the Offer and Ack messages.
     pub reply_type: DhcpReplyType,
 
+    /// Match a unicast lease renewal from the client to the gateway.
+    pub unicast_renewal: bool,
+
     /// A static route entry, sent to the client via the `Classless
     /// Static Route Option (code 131)`.
     pub re1: SubnetRouterPair,
@@ -433,29 +436,23 @@ impl Display for DhcpAction {
     }
 }
 
-// XXX I read up just enough on DHCP to get initial lease working.
-// However, I imagine there could be post-lease messages between
-// client/server and those might be unicast, at which point these
-// preds need to include that possibility. Though it may also require
-// a whole separate action (and this should perhaps be named the
-// DhcpLeaseAction).
 impl HairpinAction for DhcpAction {
     fn implicit_preds(&self) -> (Vec<Predicate>, Vec<DataPredicate>) {
         use smoltcp::wire::DhcpMessageType as SmolDMT;
 
+        let (dst_mac, src_ip, dst_ip) = if self.unicast_renewal {
+            (self.gw_mac, self.client_ip, self.gw_ip)
+        } else {
+            (MacAddr::BROADCAST, Ipv4Addr::ANY_ADDR, Ipv4Addr::LOCAL_BCAST)
+        };
+
         let hdr_preds = vec![
-            Predicate::InnerEtherDst(vec![EtherAddrMatch::Exact(
-                MacAddr::BROADCAST,
-            )]),
+            Predicate::InnerEtherDst(vec![EtherAddrMatch::Exact(dst_mac)]),
             Predicate::InnerEtherSrc(vec![EtherAddrMatch::Exact(
                 self.client_mac,
             )]),
-            Predicate::InnerSrcIp4(vec![Ipv4AddrMatch::Exact(
-                Ipv4Addr::ANY_ADDR,
-            )]),
-            Predicate::InnerDstIp4(vec![Ipv4AddrMatch::Exact(
-                Ipv4Addr::LOCAL_BCAST,
-            )]),
+            Predicate::InnerSrcIp4(vec![Ipv4AddrMatch::Exact(src_ip)]),
+            Predicate::InnerDstIp4(vec![Ipv4AddrMatch::Exact(dst_ip)]),
             Predicate::InnerIpProto(vec![IpProtoMatch::Exact(Protocol::UDP)]),
             Predicate::InnerDstPort(vec![Match::Exact(DHCP_SERVER_PORT)]),
             Predicate::InnerSrcPort(vec![Match::Exact(DHCP_CLIENT_PORT)]),
@@ -563,13 +560,14 @@ impl HairpinAction for DhcpAction {
 
         let reply_len = reply.buffer_len();
 
-        let eth_dst = if client_dhcp.broadcast {
+        let broadcast_reply = client_dhcp.broadcast && !self.unicast_renewal;
+        let eth_dst = if broadcast_reply {
             MacAddr::BROADCAST
         } else {
             self.client_mac
         };
 
-        let ip_dst = if client_dhcp.broadcast {
+        let ip_dst = if broadcast_reply {
             Ipv4Addr::LOCAL_BCAST
         } else {
             self.client_ip

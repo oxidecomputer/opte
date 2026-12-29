@@ -3010,6 +3010,81 @@ fn test_reply_to_dhcpv6_solicit_or_request() {
     }
 }
 
+#[test]
+fn test_dhcpv4_request_and_unicast_renewal() {
+    use common::dhcp::{
+        DhcpMessageType, DhcpPacket, DhcpRepr,
+        packet_from_client_dhcpv4_message_to,
+    };
+
+    let cfg = g1_cfg();
+    let ipv4 = cfg.ipv4_cfg().unwrap();
+    let mut guest = oxide_net_setup("g1_port", &cfg, None, None);
+    guest.port.start();
+    set!(guest, "port_state=running");
+
+    for (transaction_id, renewal, broadcast) in
+        [(101, false, false), (102, true, false), (103, true, true)]
+    {
+        let (dst_mac, src_ip, dst_ip) = if renewal {
+            (cfg.gateway_mac, ipv4.private_ip, ipv4.gateway_ip)
+        } else {
+            (MacAddr::BROADCAST, Ipv4Addr::ANY_ADDR, Ipv4Addr::LOCAL_BCAST)
+        };
+        let request = DhcpRepr {
+            message_type: DhcpMessageType::Request,
+            transaction_id,
+            secs: 0,
+            client_hardware_address: cfg.guest_mac.into(),
+            client_ip: src_ip.into(),
+            your_ip: Ipv4Addr::ANY_ADDR.into(),
+            server_ip: Ipv4Addr::ANY_ADDR.into(),
+            relay_agent_ip: Ipv4Addr::ANY_ADDR.into(),
+            broadcast,
+            requested_ip: (!renewal).then_some(ipv4.private_ip.into()),
+            server_identifier: (!renewal).then_some(ipv4.gateway_ip.into()),
+            router: None,
+            subnet_mask: None,
+            client_identifier: None,
+            parameter_request_list: None,
+            dns_servers: None,
+            max_size: None,
+            lease_duration: None,
+            renew_duration: None,
+            rebind_duration: None,
+            additional_options: &[],
+        };
+
+        let mut packet = packet_from_client_dhcpv4_message_to(
+            &cfg, &request, dst_mac, src_ip, dst_ip,
+        );
+        let parsed = parse_outbound(&mut packet, VpcParser {}).unwrap();
+        let result = guest.port.process(Out, parsed).unwrap();
+        let Hairpin(mut reply_packet) = result else {
+            panic!("expected DHCP reply (renewal={renewal}), got {result:?}");
+        };
+
+        let parsed = parse_inbound(&mut reply_packet, GenericUlp {})
+            .unwrap()
+            .to_full_meta();
+        let meta = parsed.meta();
+        assert_eq!(meta.inner_ether().destination(), cfg.guest_mac);
+        let Some(L3::Ipv4(ip)) = meta.inner_l3() else {
+            panic!("expected IPv4 DHCP reply");
+        };
+        assert_eq!(ip.source(), ipv4.gateway_ip);
+        assert_eq!(ip.destination(), ipv4.private_ip);
+
+        let body = meta.copy_remaining();
+        let wire = DhcpPacket::new_checked(&body).unwrap();
+        let ack = DhcpRepr::parse(&wire).unwrap();
+        assert_eq!(ack.message_type, DhcpMessageType::Ack);
+        assert_eq!(ack.transaction_id, request.transaction_id);
+        assert_eq!(ack.your_ip, ipv4.private_ip.into());
+        assert!(ack.lease_duration.is_some_and(|seconds| seconds > 0));
+    }
+}
+
 fn establish_http_conn(
     g1_cfg: &VpcCfg,
     g1: &mut PortAndVps,
