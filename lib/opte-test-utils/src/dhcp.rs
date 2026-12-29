@@ -27,15 +27,31 @@ pub fn packet_from_client_dhcpv4_message(
     cfg: &VpcCfg,
     msg: &DhcpRepr,
 ) -> MsgBlk {
+    packet_from_client_dhcpv4_message_to(
+        cfg,
+        msg,
+        MacAddr::BROADCAST,
+        Ipv4Addr::ANY_ADDR,
+        Ipv4Addr::LOCAL_BCAST,
+    )
+}
+
+pub fn packet_from_client_dhcpv4_message_to(
+    cfg: &VpcCfg,
+    msg: &DhcpRepr,
+    destination_mac: MacAddr,
+    source_ip: Ipv4Addr,
+    destination_ip: Ipv4Addr,
+) -> MsgBlk {
     let eth = Ethernet {
-        destination: MacAddr::BROADCAST,
+        destination: destination_mac,
         source: cfg.guest_mac,
         ethertype: Ethertype::IPV4,
     };
 
     let ip = Ipv4 {
-        source: Ipv4Addr::ANY_ADDR,
-        destination: Ipv4Addr::LOCAL_BCAST,
+        source: source_ip,
+        destination: destination_ip,
         protocol: IpProtocol::UDP,
         total_len: (msg.buffer_len()
             + Udp::MINIMUM_LENGTH

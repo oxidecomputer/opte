@@ -428,6 +428,7 @@ pub fn oxide_net_setup2(
         // * ICMP Echo Reply for Gateway
         // * DHCP Discover → Offer hairpin
         // * DHCP Request → Ack hairpin
+        // * DHCP unicast renewal → Ack hairpin
         // * Outbound no-spoof from Guest IP + MAC (allows unicast and multicast)
         //
         // IPv6
@@ -440,7 +441,7 @@ pub fn oxide_net_setup2(
         // * DHCPv6
         // * Deny all other NDP
         // * Outbound no-spoof from Guest IPv6 + MAC (allows unicast and multicast)
-        "set:gateway.rules.out=12",
+        "set:gateway.rules.out=13",
         // * Allow all outbound traffic
         "set:firewall.rules.out=0",
         // * Outbound IPv4 SNAT

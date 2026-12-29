@@ -59,37 +59,28 @@ pub(super) fn setup(
         ip_cfg.gateway_ip,
     );
 
-    let offer = Action::Hairpin(Arc::new(DhcpAction {
-        client_mac: ctx.cfg.guest_mac,
-        client_ip: ip_cfg.private_ip,
-        subnet_prefix_len: Ipv4PrefixLen::NETMASK_ALL,
-        gw_mac: ctx.cfg.gateway_mac,
-        gw_ip: ip_cfg.gateway_ip,
-        reply_type: DhcpReplyType::Offer,
-        re1,
-        re2: Some(re2),
-        re3: None,
-        dhcp_cfg: ctx.cfg.dhcp.clone(),
-    }));
+    for (reply_type, unicast_renewal) in [
+        (DhcpReplyType::Offer, false),
+        (DhcpReplyType::Ack, false),
+        (DhcpReplyType::Ack, true),
+    ] {
+        let action = DhcpAction {
+            client_mac: ctx.cfg.guest_mac,
+            client_ip: ip_cfg.private_ip,
+            subnet_prefix_len: Ipv4PrefixLen::NETMASK_ALL,
+            gw_mac: ctx.cfg.gateway_mac,
+            gw_ip: ip_cfg.gateway_ip,
+            reply_type,
+            unicast_renewal,
+            re1,
+            re2: Some(re2),
+            re3: None,
+            dhcp_cfg: ctx.cfg.dhcp.clone(),
+        };
 
-    let ack = Action::Hairpin(Arc::new(DhcpAction {
-        client_mac: ctx.cfg.guest_mac,
-        client_ip: ip_cfg.private_ip,
-        subnet_prefix_len: Ipv4PrefixLen::NETMASK_ALL,
-        gw_mac: ctx.cfg.gateway_mac,
-        gw_ip: ip_cfg.gateway_ip,
-        reply_type: DhcpReplyType::Ack,
-        re1,
-        re2: Some(re2),
-        re3: None,
-        dhcp_cfg: ctx.cfg.dhcp.clone(),
-    }));
-
-    let discover_rule = Rule::new(1, offer);
-    let request_rule = Rule::new(1, ack);
-
-    ctx.out_rules.push(discover_rule.finalize());
-    ctx.out_rules.push(request_rule.finalize());
+        let rule = Rule::new(1, Action::Hairpin(Arc::new(action)));
+        ctx.out_rules.push(rule.finalize());
+    }
 
     Ok(())
 }
